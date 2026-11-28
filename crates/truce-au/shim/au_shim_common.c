@@ -44,6 +44,79 @@ static void au_shim_constructor(void) {
     truce_au_init();
 }
 
+/* Editor → host gesture hooks for AU v3.
+ *
+ * The v2 shim notifies with AUEventListener, and that listener isn't in
+ * the appex process. Logic (and other v3 hosts) record an edit when the
+ * parameter tree gets touch / value / release, which only the appex can
+ * send. The appex binds one hook per Rust instance; `begin_edit` /
+ * `set_param` / `end_edit` call `truce_au_v3_host_gesture`. AU v2 never
+ * binds, so the call is a no-op there and the v2 listener stays the only
+ * notification.
+ *
+ * Same threading assumption as the v2 ctx map: bind, unbind, and gesture
+ * run on the host main thread (editor callbacks and AU deinit). The
+ * slot count matches that map. A full table drops the bind rather than
+ * grow: an AU process doesn't open 64 instances of one plug-in.
+ */
+#define TRUCE_AU_V3_GESTURE_SLOTS 64
+
+typedef struct {
+    void *rust_ctx;
+    void *host;
+    TruceAuV3GestureFn fn;
+} TruceAuV3GestureSlot;
+
+static TruceAuV3GestureSlot g_v3_gestures[TRUCE_AU_V3_GESTURE_SLOTS];
+
+__attribute__((visibility("default")))
+void truce_au_v3_host_bind(void *rust_ctx, void *host, TruceAuV3GestureFn fn) {
+    int free_slot;
+    int i;
+    if (!rust_ctx || !fn) return;
+    free_slot = -1;
+    for (i = 0; i < TRUCE_AU_V3_GESTURE_SLOTS; i++) {
+        if (g_v3_gestures[i].rust_ctx == rust_ctx) {
+            g_v3_gestures[i].host = host;
+            g_v3_gestures[i].fn = fn;
+            return;
+        }
+        if (free_slot < 0 && !g_v3_gestures[i].rust_ctx)
+            free_slot = i;
+    }
+    if (free_slot < 0) return;
+    g_v3_gestures[free_slot].rust_ctx = rust_ctx;
+    g_v3_gestures[free_slot].host = host;
+    g_v3_gestures[free_slot].fn = fn;
+}
+
+__attribute__((visibility("default")))
+void truce_au_v3_host_unbind(void *rust_ctx) {
+    int i;
+    if (!rust_ctx) return;
+    for (i = 0; i < TRUCE_AU_V3_GESTURE_SLOTS; i++) {
+        if (g_v3_gestures[i].rust_ctx == rust_ctx) {
+            g_v3_gestures[i].rust_ctx = NULL;
+            g_v3_gestures[i].host = NULL;
+            g_v3_gestures[i].fn = NULL;
+            return;
+        }
+    }
+}
+
+__attribute__((visibility("default")))
+void truce_au_v3_host_gesture(void *rust_ctx, uint32_t param_id, float plain,
+                              int32_t event) {
+    int i;
+    if (!rust_ctx) return;
+    for (i = 0; i < TRUCE_AU_V3_GESTURE_SLOTS; i++) {
+        if (g_v3_gestures[i].rust_ctx == rust_ctx && g_v3_gestures[i].fn) {
+            g_v3_gestures[i].fn(g_v3_gestures[i].host, param_id, plain, event);
+            return;
+        }
+    }
+}
+
 // Weak stubs for symbols the `export_au!` macro emits in the *consumer*
 // cdylib. They let `truce-au` build its own (unused) cdylib target -
 // which is the only way cargo stops warning about

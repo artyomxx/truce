@@ -3,6 +3,7 @@
 import os.log
 import AudioToolbox
 import CoreMIDI
+import Darwin
 
 private let logger = Logger(subsystem: "com.truce.au3", category: "AUExt")
 import AVFAudio
@@ -44,6 +45,23 @@ func truceAbiTailVersion(_ cb: UnsafePointer<AuCallbacks>) -> UInt32 {
     guard word & TRUCE_AU_ABI_MAGIC_MASK == TRUCE_AU_ABI_MAGIC else { return 0 }
     return word & 0xFF
 }
+
+/// `RTLD_DEFAULT` (`(void *)-2`). A macro, so the importer doesn't
+/// surface the name. The gesture symbols are resolved this way rather
+/// than linked: a newer appex still loads an older framework that
+/// doesn't export them, and falls back to the parameter poll.
+private func truceDlsym<T>(_ name: String, as _: T.Type) -> T? {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) else { return nil }
+    return unsafeBitCast(sym, to: T.self)
+}
+
+private typealias TruceAuV3GestureThunk = @convention(c) (
+    UnsafeMutableRawPointer?, UInt32, Float, Int32
+) -> Void
+private typealias TruceAuV3BindFn = @convention(c) (
+    UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, TruceAuV3GestureThunk?
+) -> Void
+private typealias TruceAuV3UnbindFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
 
 /// UMP packet length in 32-bit words by message type. Spec: MIDI
 /// 2.0 M2-104-UM, §2.1.4 (Message Type field).
@@ -252,10 +270,13 @@ class TruceAUAudioUnit: AUAudioUnit {
         _outputBusArray = AUAudioUnitBusArray(audioUnit: self, busType: .output, busses: [outBus])
 
         buildParameterTree()
-
+        bindEditorGestures()
     }
 
     deinit {
+        // Drop the gesture hook before `destroy`. A callback in flight
+        // would otherwise land on an instance whose Rust ctx is gone.
+        unbindEditorGestures()
         if let ctx = rustCtx, let callbacks = g_callbacks {
             callbacks.pointee.destroy(ctx)
         }
@@ -1097,6 +1118,55 @@ class TruceAUAudioUnit: AUAudioUnit {
             didChangeValue(forKey: "latency")
         }
     }
+
+    // Resolved on first use, which is `init` after the framework is
+    // loaded. Missing symbols mean an older framework: gestures stay
+    // unbound and the poll in the view controller is the only notify path.
+    private static let gestureBind: TruceAuV3BindFn? = truceDlsym(
+        "truce_au_v3_host_bind", as: TruceAuV3BindFn.self)
+    private static let gestureUnbind: TruceAuV3UnbindFn? = truceDlsym(
+        "truce_au_v3_host_unbind", as: TruceAuV3UnbindFn.self)
+
+    /// `host` is this instance, unretained. `deinit` unbinds before the
+    /// instance is freed, and both run on the main thread.
+    private static let gestureThunk: TruceAuV3GestureThunk = { host, paramId, plain, event in
+        guard let host else { return }
+        Unmanaged<TruceAUAudioUnit>.fromOpaque(host)
+            .takeUnretainedValue()
+            .deliverEditorGesture(paramId: paramId, plain: plain, event: event)
+    }
+
+    private func bindEditorGestures() {
+        guard let ctx = rustCtx, let bind = Self.gestureBind else { return }
+        bind(ctx, Unmanaged.passUnretained(self).toOpaque(), Self.gestureThunk)
+    }
+
+    private func unbindEditorGestures() {
+        guard let ctx = rustCtx, let unbind = Self.gestureUnbind else { return }
+        unbind(ctx)
+    }
+
+    /// Editor `begin_edit` / `set_param` / `end_edit`, arrived as touch /
+    /// value / release. `originator: nil` so the host's observer is not
+    /// filtered out. `isSyncingToHost` keeps `implementorValueObserver`
+    /// from writing the same value back into Rust: the editor already
+    /// stored it, and that write is what would re-enter the gesture.
+    private func deliverEditorGesture(paramId: UInt32, plain: Float, event: Int32) {
+        guard let param = _parameterTree?.parameter(withAddress: AUParameterAddress(paramId))
+        else { return }
+        let kind: AUParameterAutomationEventType
+        switch event {
+        case Int32(TRUCE_AU_V3_EVENT_TOUCH):
+            kind = .touch
+        case Int32(TRUCE_AU_V3_EVENT_RELEASE):
+            kind = .release
+        default:
+            kind = .value
+        }
+        isSyncingToHost = true
+        defer { isSyncingToHost = false }
+        param.setValue(plain, originator: nil, atHostTime: 0, eventType: kind)
+    }
 }
 
 // MARK: - Factory
@@ -1249,8 +1319,11 @@ class AudioUnitFactory: AUViewController, AUAudioUnitFactory {
         centerGUI()
         #endif
 
-        // Sync Rust param values → AUParameterTree at ~30fps.
-        // This ensures the host sees GUI-initiated param changes (KVO).
+        // Sync Rust param values → AUParameterTree at ~30fps for changes
+        // that never went through an editor gesture (a value the audio
+        // thread published, a preset load that assigned `param.value`).
+        // A drag already delivered touch / value / release, and this
+        // tick then sees equal values and skips them.
         startParamSync()
     }
 
@@ -1496,7 +1569,9 @@ class AudioUnitFactory: AUViewController, AUAudioUnitFactory {
     }
 
     /// Push current Rust param values to the AUParameterTree so the host
-    /// sees changes made via the custom GUI (triggers KVO notification).
+    /// sees a change that didn't come from an editor gesture. Editor
+    /// drags go through `deliverEditorGesture` immediately; this catches
+    /// the rest. `setValue` is what notifies the host.
     private var syncCount = 0
 
     private func syncParamsToHost() {

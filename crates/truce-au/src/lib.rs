@@ -17,11 +17,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 #[cfg(target_os = "macos")]
 use std::thread::{self, JoinHandle, Thread};
 
-// `Float::from_f64` is only invoked from the macOS-only `set_param`
-// closure in `cb_gui_open` (the AU v2 host notifier path). Gate the
-// import so iOS builds, which take a `_id`-no-op branch instead,
-// don't flag it as unused.
-#[cfg(target_os = "macos")]
+// `Float::from_f64` converts the editor's normalized write to the plain
+// value the AU parameter tree and the v2 listener both take. iOS is v3
+// only and still sends that plain value through the gesture hook.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use truce_core::Float;
 use truce_core::SYSEX_POOL_PREALLOC;
 use truce_core::cast::{len_u32, sample_pos_i64};
@@ -2205,30 +2204,38 @@ unsafe extern "C" fn cb_gui_open<P: PluginExport>(
                 let transport_slot = inst.transport_slot.clone();
                 let ctx_for_begin = ctx_raw;
                 let ctx_for_end = ctx_raw;
-                // iOS AU v3 hosts the editor inside an .appex; v2's
-                // `AUEventListener` doesn't exist there. Parameter
-                // changes from the editor flow to the host directly
-                // through the AUParameterTree's setter (handled by the
-                // Swift shim). The begin/set/end closures are no-ops on
-                // iOS so the plugin's editor code stays platform-agnostic.
+                let params_for_begin = params.clone();
+                let params_for_end = params.clone();
+                // v2 (macOS, in-process) hears `AUEventListenerNotify`.
+                // That listener is not in the v3 appex, so the same three
+                // calls also go through `truce_au_v3_host_gesture`. The
+                // appex turns them into touch / value / release on the
+                // parameter tree. Nothing is bound in a v2 component, so
+                // the v3 call no-ops there and the listener is the only
+                // notification. A v3 appex that hasn't bound (older
+                // template) no-ops the other way, and its poll still
+                // publishes values.
                 let context = PluginContext::from_closures(
                     ClosureBridge {
-                        #[cfg(target_os = "macos")]
                         begin_edit: Box::new(move |id| {
-                            // Broadcasts kAudioUnitEvent_BeginParameterChangeGesture
-                            // via AUEventListenerNotify so hosts (Logic, Live,
-                            // Reaper) group subsequent set_param calls into one
-                            // undo step and one automation gesture.
+                            // Current plain value, before the drag moves
+                            // it. Touch has to report the value the
+                            // parameter already has; a zero here would
+                            // write 0 into the tree at gesture start.
+                            let plain =
+                                f32::from_f64(params_for_begin.get_plain(id).unwrap_or(0.0));
+                            #[cfg(target_os = "macos")]
                             truce_au_v2_host_begin_param_gesture(
                                 ctx_for_begin.as_ptr().cast_mut(),
                                 id,
                             );
+                            truce_au_v3_host_gesture(
+                                ctx_for_begin.as_ptr().cast_mut(),
+                                id,
+                                plain,
+                                TRUCE_AU_V3_EVENT_TOUCH,
+                            );
                         }),
-                        #[cfg(target_os = "ios")]
-                        begin_edit: Box::new(move |_id| {
-                            let _ = ctx_for_begin;
-                        }),
-                        #[cfg(target_os = "macos")]
                         set_param: Box::new(move |id, value| {
                             // One combined trait dispatch (set_normalized
                             // + get_plain) instead of two - the
@@ -2237,26 +2244,25 @@ unsafe extern "C" fn cb_gui_open<P: PluginExport>(
                             let plain = f32::from_f64(
                                 params_for_set.set_normalized_returning_plain(id, value),
                             );
+                            #[cfg(target_os = "macos")]
                             truce_au_v2_host_set_param(ctx_raw.as_ptr().cast_mut(), id, plain);
+                            truce_au_v3_host_gesture(
+                                ctx_raw.as_ptr().cast_mut(),
+                                id,
+                                plain,
+                                TRUCE_AU_V3_EVENT_VALUE,
+                            );
                         }),
-                        #[cfg(target_os = "ios")]
-                        set_param: Box::new(move |id, value| {
-                            // No host-notify on iOS; just write the
-                            // normalised value through. The Swift shim
-                            // polls the parameter tree.
-                            let _ = ctx_raw;
-                            let _ = params_for_set.set_normalized_returning_plain(id, value);
-                        }),
-                        #[cfg(target_os = "macos")]
                         end_edit: Box::new(move |id| {
-                            // Closes the gesture started by begin_edit so the
-                            // host commits the undo group / stops automation
-                            // recording.
+                            let plain = f32::from_f64(params_for_end.get_plain(id).unwrap_or(0.0));
+                            #[cfg(target_os = "macos")]
                             truce_au_v2_host_end_param_gesture(ctx_for_end.as_ptr().cast_mut(), id);
-                        }),
-                        #[cfg(target_os = "ios")]
-                        end_edit: Box::new(move |_id| {
-                            let _ = ctx_for_end;
+                            truce_au_v3_host_gesture(
+                                ctx_for_end.as_ptr().cast_mut(),
+                                id,
+                                plain,
+                                TRUCE_AU_V3_EVENT_RELEASE,
+                            );
                         }),
                         request_resize: Box::new(move |w, h| {
                             // AU v2 has no host-driven resize API: the
@@ -2441,6 +2447,30 @@ unsafe extern "C" {
     fn truce_au_v2_host_begin_param_gesture(ctx: *mut std::ffi::c_void, param_id: u32);
     fn truce_au_v2_host_end_param_gesture(ctx: *mut std::ffi::c_void, param_id: u32);
     fn truce_au_v2_host_latency_changed(ctx: *mut std::ffi::c_void);
+}
+
+// Gesture event codes in `au_shim_types.h` (`TRUCE_AU_V3_EVENT_*`).
+// The header test locks these to that enum so a Swift `setValue` event
+// type can't drift. Unused on non-Apple lib builds: the only call sites
+// are the Apple editor closures.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+const TRUCE_AU_V3_EVENT_VALUE: i32 = 0;
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+const TRUCE_AU_V3_EVENT_TOUCH: i32 = 1;
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+const TRUCE_AU_V3_EVENT_RELEASE: i32 = 2;
+
+// AU v3 editor → parameter-tree gestures. The symbols are in
+// `au_shim_common.c` (macOS and iOS). Unbound ctx is a no-op, which is
+// the v2 component and any appex that didn't call bind.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+unsafe extern "C" {
+    fn truce_au_v3_host_gesture(
+        rust_ctx: *mut std::ffi::c_void,
+        param_id: u32,
+        plain: f32,
+        event: i32,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2780,6 +2810,24 @@ mod tests {
     use truce_core::editor::{Editor, IdleClock, PluginContext, RawWindowHandle};
     use truce_core::wrapper::PluginCell;
 
+    // The lib only calls `gesture`. Bind and unbind are the appex's side
+    // of the same C symbols; this test stands in for that appex.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    unsafe extern "C" {
+        fn truce_au_v3_host_bind(
+            rust_ctx: *mut std::ffi::c_void,
+            host: *mut std::ffi::c_void,
+            callback: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u32, f32, i32)>,
+        );
+        fn truce_au_v3_host_unbind(rust_ctx: *mut std::ffi::c_void);
+        fn truce_au_v3_host_gesture(
+            rust_ctx: *mut std::ffi::c_void,
+            param_id: u32,
+            plain: f32,
+            event: i32,
+        );
+    }
+
     struct CountingEditor(Arc<AtomicUsize>);
 
     impl Editor for CountingEditor {
@@ -3095,6 +3143,102 @@ mod tests {
              crate::ffi::TRUCE_AU_ABI_VERSION ({}); bump both together when appending a callback",
             crate::ffi::TRUCE_AU_ABI_VERSION,
         );
+    }
+
+    /// The gesture event codes the editor sends are Apple's
+    /// `AUParameterAutomationEventType` values, copied into
+    /// `au_shim_types.h` because Swift does not import C macros. The
+    /// appex switches on those names.
+    #[test]
+    fn v3_gesture_event_codes_match_header() {
+        for (name, value) in [
+            ("TRUCE_AU_V3_EVENT_VALUE", super::TRUCE_AU_V3_EVENT_VALUE),
+            ("TRUCE_AU_V3_EVENT_TOUCH", super::TRUCE_AU_V3_EVENT_TOUCH),
+            (
+                "TRUCE_AU_V3_EVENT_RELEASE",
+                super::TRUCE_AU_V3_EVENT_RELEASE,
+            ),
+        ] {
+            let needle = format!("{name} = {value}");
+            assert!(
+                AU_SHIM_TYPES_H.contains(&needle),
+                "au_shim_types.h must define `{needle}` so the appex's \
+                 setValue event type matches the editor's gesture call"
+            );
+        }
+    }
+
+    /// Bind, deliver, unbind. The callback is what the appex registers;
+    /// here it records into the `host` pointer instead of touching an
+    /// `AUParameter`. An unbound ctx delivers nothing, and one instance's
+    /// events don't land on another.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn v3_gesture_reaches_only_the_bound_instance() {
+        struct Hit {
+            id: u32,
+            event: i32,
+            plain: f32,
+            n: u32,
+        }
+        /// Unbind even when an assertion fails, so a dangling slot isn't
+        /// left pointing at this frame for a later test.
+        struct Bound(*mut std::ffi::c_void);
+        impl Drop for Bound {
+            fn drop(&mut self) {
+                unsafe { truce_au_v3_host_unbind(self.0) };
+            }
+        }
+        unsafe extern "C" fn thunk(host: *mut std::ffi::c_void, id: u32, plain: f32, event: i32) {
+            let hit = unsafe { &mut *host.cast::<Hit>() };
+            hit.id = id;
+            hit.event = event;
+            hit.plain = plain;
+            hit.n += 1;
+        }
+
+        let mut hit = Hit {
+            id: 0,
+            event: -1,
+            plain: 0.0,
+            n: 0,
+        };
+        let mut other = Hit {
+            id: 0,
+            event: -1,
+            plain: 0.0,
+            n: 0,
+        };
+        // Identity tokens. The map compares them and never dereferences.
+        let mut ctx_token = 0u8;
+        let mut other_token = 0u8;
+        let ctx = std::ptr::from_mut(&mut ctx_token).cast::<std::ffi::c_void>();
+        let other_ctx = std::ptr::from_mut(&mut other_token).cast::<std::ffi::c_void>();
+        let _bound = Bound(ctx);
+        let _other_bound = Bound(other_ctx);
+
+        unsafe {
+            truce_au_v3_host_gesture(ctx, 7, 0.25, super::TRUCE_AU_V3_EVENT_TOUCH);
+            truce_au_v3_host_bind(ctx, std::ptr::from_mut(&mut hit).cast(), Some(thunk));
+            truce_au_v3_host_bind(
+                other_ctx,
+                std::ptr::from_mut(&mut other).cast(),
+                Some(thunk),
+            );
+            truce_au_v3_host_gesture(ctx, 7, 0.25, super::TRUCE_AU_V3_EVENT_TOUCH);
+            truce_au_v3_host_gesture(ctx, 7, 0.5, super::TRUCE_AU_V3_EVENT_VALUE);
+            truce_au_v3_host_gesture(other_ctx, 9, 1.0, super::TRUCE_AU_V3_EVENT_RELEASE);
+            truce_au_v3_host_unbind(ctx);
+            truce_au_v3_host_gesture(ctx, 7, 0.5, super::TRUCE_AU_V3_EVENT_RELEASE);
+        }
+
+        assert_eq!(hit.n, 2, "unbound and post-unbind events are dropped");
+        assert_eq!(hit.id, 7);
+        assert_eq!(hit.event, super::TRUCE_AU_V3_EVENT_VALUE);
+        assert_eq!(hit.plain, 0.5);
+        assert_eq!(other.n, 1);
+        assert_eq!(other.id, 9);
+        assert_eq!(other.event, super::TRUCE_AU_V3_EVENT_RELEASE);
     }
 
     /// The AU v2 param-notify pump drains what the audio thread queues

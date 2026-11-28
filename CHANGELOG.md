@@ -2,6 +2,10 @@
 
 Notable changes per release.
 
+## 7.0.2
+
+- AU v3: an editor parameter drag notifies the host as touch, value, and release on the parameter tree. The extension used to copy parameter values across on a timer and never sent a gesture, so a host that records an edit from those events heard nothing for the drag. AU v2 still uses its parameter listener. An extension from this change still runs against an older framework and falls back to the timer.
+
 ## 7.0.1
 
 - CLI: `cargo truce uninstall` removes AAX bundles on Windows; it looked only in the macOS Avid folder.

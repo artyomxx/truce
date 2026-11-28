@@ -108,6 +108,12 @@ fn main() {
     println!("cargo:rustc-link-arg-cdylib=-Wl,-exported_symbol,_g_callbacks");
     println!("cargo:rustc-link-arg-cdylib=-Wl,-exported_symbol,_g_param_descriptors");
     println!("cargo:rustc-link-arg-cdylib=-Wl,-exported_symbol,_g_num_params");
+    // The v3 appex dlsyms these. They live in au_shim_common.c (macOS and
+    // iOS). An unexported copy makes dlsym miss and the appex fall back
+    // to polling, so a gesture change would silently do nothing.
+    println!("cargo:rustc-link-arg-cdylib=-Wl,-exported_symbol,_truce_au_v3_host_bind");
+    println!("cargo:rustc-link-arg-cdylib=-Wl,-exported_symbol,_truce_au_v3_host_unbind");
+    println!("cargo:rustc-link-arg-cdylib=-Wl,-exported_symbol,_truce_au_v3_host_gesture");
 
     if is_macos {
         // AU v2 factory + v2 cocoa-view class-name lookup. Both
