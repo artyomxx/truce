@@ -2,9 +2,23 @@
 
 Notable changes per release.
 
-## 7.0.2
+## 7.0.3
 
 - AU v3: an editor parameter drag notifies the host as touch, value, and release on the parameter tree. The extension used to copy parameter values across on a timer and never sent a gesture, so a host that records an edit from those events heard nothing for the drag. AU v2 still uses its parameter listener. An extension from this change still runs against an older framework and falls back to the timer.
+
+## 7.0.2
+
+- Params: `#[nested]` array lengths can be consts (#229); LV2 still needs a literal. The build metadata they need is schema 2, which tools built against an older truce refuse rather than misread.
+- Editors: macOS opens the editor once its view is in a window (#234), and AU v3 drives `Editor::idle`.
+- Editors: a resizable built-in grid's minimum height is its shortest layout's, not its narrowest's, so a window dragged larger no longer jumps taller than the screen (the GUI Zoo GPU standalone grew to 1353 px). At a narrow width it takes the height it's given and clips the wrapped rows rather than growing past it.
+- CLAP, VST3: reversed discrete and enum parameters keep their stepped / list flags.
+- CLAP: plugins no longer need a `clap-sys` dependency, so any version of it in theirs is fine (#258).
+- Standalone (Linux): a held QWERTY key no longer retriggers its note (#255).
+- Standalone: saving a preset prints where it went.
+- Testing: `state_file`, the driver and `cargo truce screenshot --state` take the `.trucepreset` Cmd/Ctrl+S saves (#261).
+- CLI: `cargo truce package --assemble-from <DIR>` builds installers from existing bundles (e.g. signed elsewhere), packaged as found. `--no-installer` stages them on every OS; on macOS, where it was accepted and ignored, it now skips the `.pkg`.
+- CLI: `package`, `build` and `install` use each plugin's own default formats instead of the workspace's combined ones, and `package --suite` builds only the suite's members.
+- CLI: Windows packages PACE-sign AAX again.
 
 ## 7.0.1
 

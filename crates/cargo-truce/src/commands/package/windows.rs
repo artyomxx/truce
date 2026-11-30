@@ -13,21 +13,21 @@
 //! the installing machine. Pass `--host-only` to skip the cross-arch build
 //! for faster dev iteration (or use `--universal` explicitly as a no-op).
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::PkgFormat;
+use super::formats::PluginFormats;
 use super::stage::stage_external_packaged;
 use crate::commands::build_dylibs::BuildFormat;
 use crate::external::ExternalFormat;
 use crate::install_scope::{PkgScope, note_once};
 use crate::{
-    Config, PluginDef, Res, build_aax_template, cargo_build, detect_default_features, load_config,
-    project_root, read_workspace_version, release_lib_for_target, resolve_aax_sdk_path,
-    rustup_has_target, tag_info, tag_ok, tag_warn, tmp_aax_template, tmp_manifests,
+    Config, PluginDef, Res, build_aax_template, cargo_build, load_config, project_root,
+    read_workspace_version, release_lib_for_target, resolve_aax_sdk_path, rustup_has_target,
+    tag_info, tag_ok, tag_warn, tmp_aax_template, tmp_manifests,
 };
 
 // ---------------------------------------------------------------------------
@@ -102,8 +102,20 @@ impl TargetArch {
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
-pub(crate) fn cmd_package_windows(args: &[String], selection: &super::SuiteSelection) -> Res {
+pub(crate) fn cmd_package_windows(
+    args: &[String],
+    selection: &super::SuiteSelection,
+    assemble_from: Option<&Path>,
+) -> Res {
     let opts = parse_args(args)?;
+    if assemble_from.is_some() {
+        if opts.no_installer {
+            return Err("--assemble-from makes the installer; drop --no-installer".into());
+        }
+        if opts.target_cpu_arg.is_some() {
+            return Err("--assemble-from doesn't build, so --target-cpu has no effect".into());
+        }
+    }
 
     // Fail fast: `cargo truce package` ends with an Inno Setup run,
     // and dual-arch builds can spend 20+ minutes before reaching it.
@@ -128,7 +140,6 @@ pub(crate) fn cmd_package_windows(args: &[String], selection: &super::SuiteSelec
         "0.0.0".to_string()
     });
 
-    let formats = resolve_formats(&config, opts.format_str.as_deref())?;
     let plugins = resolve_plugins(&config, opts.plugin_filter.as_deref())?;
     let archs = opts.archs();
     let universal = archs.len() > 1;
@@ -150,7 +161,17 @@ pub(crate) fn cmd_package_windows(args: &[String], selection: &super::SuiteSelec
             .map(|s| s.resolve(&config.plugin))
             .collect::<std::result::Result<_, _>>()?
     };
+    // With `--suite <name>`, build and package only those suites' members
+    // (and their per-plugin installers) instead of every plugin.
+    let plugins =
+        super::suite_members(selection, opts.plugin_filter.is_some(), &suites).unwrap_or(plugins);
     let need_staging_for_suites = !selection.want_per_plugin() && !suites.is_empty();
+
+    // Each plugin's formats; `formats` is every format any of them ships.
+    let requested = requested_formats(&config, opts.format_str.as_deref())?;
+    let plugin_formats =
+        PluginFormats::resolve(&root, &plugins, requested.as_deref(), windows_formats)?;
+    let formats = plugin_formats.all().to_vec();
 
     // Scope resolution: CLI > truce.toml [packaging] preferred_scope >
     // OS default (`--ask`).
@@ -190,6 +211,12 @@ pub(crate) fn cmd_package_windows(args: &[String], selection: &super::SuiteSelec
     }
 
     // Warn about missing signing credentials unless --no-sign was passed.
+    if assemble_from.is_some() {
+        eprintln!(
+            "Assembling from already-built bundles: no build, and the bundles are \
+             packaged as found (not re-signed); only the installer is signed."
+        );
+    }
     if !opts.no_sign && !WindowsSigningEnv::from_env().is_configured() {
         eprintln!(
             "WARNING: no Windows signing credentials configured. Binaries and \
@@ -200,49 +227,80 @@ pub(crate) fn cmd_package_windows(args: &[String], selection: &super::SuiteSelec
         );
     }
 
-    build_all_formats(&plugins, &formats, &archs, &root)?;
+    if assemble_from.is_none() {
+        build_all_formats(&plugins, &plugin_formats, &archs, &root)?;
+    }
 
     let dist_dir = truce_build::target_dir(&root).join("dist");
     fs::create_dir_all(&dist_dir)?;
+    // Assembled trees get a staging root of their own, so a `<DIR>` that
+    // is a previous run's `plugin/` staging is never the copy's target.
+    // Joined a component at a time: a `/` inside one `join` would print
+    // as `target\package/windows/...` on Windows.
+    let plugins_root = truce_build::target_dir(&root)
+        .join("package")
+        .join("windows")
+        .join(if assemble_from.is_some() {
+            "assemble"
+        } else {
+            "plugin"
+        });
 
     for p in &plugins {
         eprintln!("\nPackaging: {} ({})", p.name, archs_label(&archs));
 
-        let staging = truce_build::target_dir(&root)
-            .join("package/windows/plugin")
-            .join(&p.bundle_id);
-        let _ = fs::remove_dir_all(&staging);
-        fs::create_dir_all(&staging)?;
+        let staging = plugins_root.join(&p.bundle_id);
+        let formats = plugin_formats.of(p);
+        let presets = if let Some(from) = assemble_from {
+            let src = super::assemble::plugin_dir(from, p)?;
+            check_assembled(&root, p, formats, &archs, &src)?;
+            super::assemble::copy_into_staging(&src, &staging)?;
+            // The build that staged the tree staged its presets too.
+            detect_windows_presets(p, formats, &staging)
+        } else {
+            let _ = fs::remove_dir_all(&staging);
+            fs::create_dir_all(&staging)?;
 
-        let mut all_signable: Vec<PathBuf> = Vec::new();
-        for &arch in &archs {
-            let staged = stage_plugin(&root, p, &config, &formats, &staging, arch)?;
-            all_signable.extend(staged.signable);
-        }
-        // Factory presets (arch-independent, not signed). Staged here
-        // so all output modes carry them; the per-plugin `render_iss`
-        // below references them via the returned flags.
-        let presets = stage_windows_presets(&root, &config, p, &formats, &staging)?;
+            let mut all_signable: Vec<PathBuf> = Vec::new();
+            for &arch in &archs {
+                let staged = stage_plugin(&root, p, &config, formats, &staging, arch)?;
+                all_signable.extend(staged.signable);
+            }
+            // Factory presets (arch-independent, not signed). Staged here
+            // so all output modes carry them; the per-plugin `render_iss`
+            // below references them via the returned flags.
+            let presets = stage_windows_presets(&root, &config, p, formats, &staging)?;
 
-        if !opts.no_sign {
-            // PACE-sign every AAX bundle (one per arch). PACE wraps the binary;
-            // Authenticode signs the wrapped result - so PACE first.
-            // `--no-pace-sign` (or `--no-sign`) skips the wraptool round-trip
-            // while keeping Authenticode for smoke tests.
-            if !opts.no_pace_sign && formats.iter().any(|f| matches!(f, PkgFormat::Aax)) {
-                let aax_bundle = staging.join(format!("{}.aaxplugin", p.file_stem()));
-                for &arch in &archs {
-                    let inner_wrapper = aax_bundle
-                        .join("Contents")
-                        .join(arch.aax_bundle_subdir())
-                        .join(format!("{}.aaxplugin", p.file_stem()));
-                    if inner_wrapper.exists() {
-                        pace_sign_aax(&inner_wrapper)?;
+            if !opts.no_sign {
+                // PACE-sign every AAX bundle (one per arch). PACE wraps the
+                // binary; Authenticode signs the wrapped result - so PACE
+                // first. `--no-pace-sign` (or `--no-sign`) skips the
+                // wraptool round-trip while keeping Authenticode for smoke
+                // tests.
+                if !opts.no_pace_sign && formats.iter().any(|f| matches!(f, PkgFormat::Aax)) {
+                    // Only the host arch stages AAX; there a missing
+                    // wrapper is an error, not a skip, or the installer
+                    // would ship it unsigned (or not at all) silently.
+                    let staged = Staged { dir: &staging, p };
+                    for &arch in &archs {
+                        let Some(wrapper) = staged.expected(PkgFormat::Aax, arch) else {
+                            continue;
+                        };
+                        if !wrapper.exists() {
+                            return Err(format!(
+                                "{}: no staged AAX wrapper at {} to PACE-sign",
+                                p.name,
+                                wrapper.display()
+                            )
+                            .into());
+                        }
+                        pace_sign_aax(&wrapper)?;
                     }
                 }
+                sign_files(&all_signable)?;
             }
-            sign_files(&all_signable)?;
-        }
+            presets
+        };
 
         if opts.no_installer {
             eprintln!(
@@ -263,7 +321,7 @@ pub(crate) fn cmd_package_windows(args: &[String], selection: &super::SuiteSelec
         }
 
         let iss = render_iss(
-            &config, p, &formats, &archs, &staging, &version, &dist_dir, scope, presets,
+            &config, p, formats, &archs, &staging, &version, &dist_dir, scope, presets,
         );
         let iss_path = staging.join("installer.iss");
         fs::write(&iss_path, &iss)?;
@@ -296,13 +354,15 @@ pub(crate) fn cmd_package_windows(args: &[String], selection: &super::SuiteSelec
 
     if !suites.is_empty() {
         eprintln!("\nSuite installers");
-        let plugins_root = truce_build::target_dir(&root).join("package/windows/plugin");
-        let suite_root = truce_build::target_dir(&root).join("package/windows/suite");
+        let suite_root = truce_build::target_dir(&root)
+            .join("package")
+            .join("windows")
+            .join("suite");
         for suite in &suites {
             package_one_suite(
                 &config,
                 suite,
-                &formats,
+                &plugin_formats,
                 &archs,
                 &plugins_root,
                 &suite_root,
@@ -424,48 +484,33 @@ fn parse_args(args: &[String]) -> std::result::Result<Opts, crate::CargoTruceErr
     Ok(opts)
 }
 
-fn resolve_formats(
+/// `--formats`, else `[packaging] formats` from truce.toml; `None` when
+/// neither is set, so each plugin takes its own default features.
+fn requested_formats(
     config: &Config,
     format_str: Option<&str>,
-) -> std::result::Result<Vec<PkgFormat>, crate::CargoTruceError> {
-    let raw = if let Some(s) = format_str {
-        PkgFormat::parse_list(s)?
+) -> std::result::Result<Option<Vec<PkgFormat>>, crate::CargoTruceError> {
+    if let Some(s) = format_str {
+        Ok(Some(PkgFormat::parse_list(s)?))
     } else if !config.packaging.formats.is_empty() {
-        PkgFormat::parse_list(&config.packaging.formats.join(","))?
+        Ok(Some(PkgFormat::parse_list(
+            &config.packaging.formats.join(","),
+        )?))
     } else {
-        let available: HashSet<String> = detect_default_features();
-        let mut fmts = Vec::new();
-        if available.contains("clap") {
-            fmts.push(PkgFormat::Clap);
-        }
-        if available.contains("vst3") {
-            fmts.push(PkgFormat::Vst3);
-        }
-        if available.contains("vst2") {
-            fmts.push(PkgFormat::Vst2);
-        }
-        if available.contains("aax") {
-            fmts.push(PkgFormat::Aax);
-        }
-        if available.contains("standalone") {
-            fmts.push(PkgFormat::Standalone);
-        }
-        fmts.extend(
-            crate::external::defaults_for(&available)?
-                .into_iter()
-                .map(PkgFormat::External),
-        );
-        fmts
-    };
+        Ok(None)
+    }
+}
 
-    // AU v2 / v3 are macOS-only. Drop silently: we don't want cross-platform
-    // truce.toml files to error on the Windows runner just because they list
-    // au2/au3 for macOS.
-    let filtered: Vec<PkgFormat> = raw
+/// What a Windows installer can carry of a run's formats. AU v2 / v3 are
+/// macOS-only: dropped silently, so a cross-platform truce.toml listing
+/// them doesn't fail the Windows runner.
+fn windows_formats(
+    formats: Vec<PkgFormat>,
+) -> std::result::Result<Vec<PkgFormat>, crate::CargoTruceError> {
+    let filtered: Vec<PkgFormat> = formats
         .into_iter()
         .filter(|f| !matches!(f, PkgFormat::Au2 | PkgFormat::Au3))
         .collect();
-
     if filtered.is_empty() {
         return Err("no Windows-eligible formats selected (AU is macOS-only)".into());
     }
@@ -534,32 +579,39 @@ fn build_format_arch(
 /// loop over architectures.
 fn build_all_formats(
     plugins: &[&PluginDef],
-    formats: &[PkgFormat],
+    plugin_formats: &PluginFormats,
     archs: &[TargetArch],
     root: &Path,
 ) -> Res {
-    let has_aax = formats.iter().any(|f| matches!(f, PkgFormat::Aax));
-    let has_standalone = formats.iter().any(|f| matches!(f, PkgFormat::Standalone));
+    let formats = plugin_formats.all();
+    let aax_plugins = plugin_formats.plugins_with(plugins, PkgFormat::Aax);
+    let standalone_plugins = plugin_formats.plugins_with(plugins, PkgFormat::Standalone);
 
     // Every format staged from one plugin cdylib, in `formats` order.
     // `build_format` hands back `None` for the two that aren't - the
     // standalone host is a `[[bin]]`, AU v3 wraps the AU v2 build -
     // and AAX comes last below because it is host-arch-only.
-    let cdylib_formats: Vec<BuildFormat> = formats
+    // Each build covers only the plugins packaged in that format.
+    let cdylib_formats: Vec<(PkgFormat, BuildFormat)> = formats
         .iter()
         .filter(|f| !matches!(f, PkgFormat::Aax))
-        .filter_map(|f| f.build_format())
+        .filter_map(|&f| f.build_format().map(|b| (f, b)))
         .collect();
 
     for &arch in archs {
         eprintln!("Building for {}", arch.tag());
         let triple = arch.triple();
 
-        for &format in &cdylib_formats {
-            build_format_arch(plugins, root, arch, format)?;
+        for &(pkg, format) in &cdylib_formats {
+            build_format_arch(
+                &plugin_formats.plugins_with(plugins, pkg),
+                root,
+                arch,
+                format,
+            )?;
         }
 
-        if has_standalone {
+        if !standalone_plugins.is_empty() {
             // Standalone is a `[[bin]]` not a cdylib, so the build
             // outputs land at `target/{triple}/release/{bin_stem}.exe`
             // - no per-format suffix to manage. We just leave the
@@ -612,7 +664,7 @@ fn build_all_formats(
                 "standalone".into(),
             ];
             let base_refs: Vec<&str> = base_args.iter().map(std::string::String::as_str).collect();
-            for p in plugins {
+            for p in &standalone_plugins {
                 let bin_name = crate::read_standalone_bin_name(&p.crate_name)
                     .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
                 crate::cargo_rustc_bin(&[], &base_refs, &p.crate_name, &bin_name, link_args)?;
@@ -623,8 +675,8 @@ fn build_all_formats(
         // AAX Rust cdylib for the host arch. The Rust code itself cross-
         // compiles fine - we're just avoiding orphan binaries that would
         // have nothing to pair with in the installer.
-        if has_aax && arch == TargetArch::host() {
-            build_format_arch(plugins, root, arch, BuildFormat::Aax)?;
+        if !aax_plugins.is_empty() && arch == TargetArch::host() {
+            build_format_arch(&aax_plugins, root, arch, BuildFormat::Aax)?;
         }
     }
 
@@ -638,6 +690,132 @@ fn build_all_formats(
 struct StagedPlugin {
     /// Files to feed signtool for one arch's staging pass.
     signable: Vec<PathBuf>,
+}
+
+/// Where each format lands in one plugin's Windows staging tree: the
+/// layout `--no-installer` leaves and `--assemble-from` reads. Staging,
+/// PACE signing, the `.iss` and the assemble check all take their paths
+/// from here, so they can't disagree.
+struct Staged<'a> {
+    dir: &'a Path,
+    p: &'a PluginDef,
+}
+
+impl Staged<'_> {
+    fn clap(&self, arch: TargetArch) -> PathBuf {
+        self.dir
+            .join("clap")
+            .join(arch.tag())
+            .join(format!("{}.clap", self.p.file_stem()))
+    }
+
+    /// The VST3 bundle's per-arch directory (`Contents/x86_64-win`, ...).
+    fn vst3_arch_dir(&self, arch: TargetArch) -> PathBuf {
+        self.dir
+            .join("vst3")
+            .join(format!("{}.vst3", self.p.file_stem()))
+            .join("Contents")
+            .join(arch.vst3_bundle_subdir())
+    }
+
+    fn vst3(&self, arch: TargetArch) -> PathBuf {
+        self.vst3_arch_dir(arch)
+            .join(format!("{}.vst3", self.p.file_stem()))
+    }
+
+    fn vst2(&self, arch: TargetArch) -> PathBuf {
+        self.dir
+            .join("vst2")
+            .join(arch.tag())
+            .join(format!("{}.dll", self.p.file_stem()))
+    }
+
+    /// Where an external format's helper stages its bundle for `arch`.
+    fn external_dir(&self, e: &ExternalFormat, arch: TargetArch) -> PathBuf {
+        self.dir.join(&e.format).join(arch.tag())
+    }
+
+    fn external(&self, e: &ExternalFormat, arch: TargetArch) -> PathBuf {
+        self.external_dir(e, arch).join(e.bundle_name_for(self.p))
+    }
+
+    fn aax_contents(&self) -> PathBuf {
+        self.dir
+            .join("aax")
+            .join(format!("{}.aaxplugin", self.p.file_stem()))
+            .join("Contents")
+    }
+
+    fn aax_arch_dir(&self, arch: TargetArch) -> PathBuf {
+        self.aax_contents().join(arch.aax_bundle_subdir())
+    }
+
+    /// The AAX template wrapper for `arch` - what PACE wraps.
+    fn aax_wrapper(&self, arch: TargetArch) -> PathBuf {
+        self.aax_arch_dir(arch)
+            .join(format!("{}.aaxplugin", self.p.file_stem()))
+    }
+
+    /// The arch-tagged Rust cdylib the wrapper loads from `Resources/`.
+    fn aax_resource_dll(&self, arch: TargetArch) -> PathBuf {
+        self.aax_contents().join("Resources").join(format!(
+            "{}_aax_{}.dll",
+            self.p.dylib_stem(),
+            arch.tag()
+        ))
+    }
+
+    fn standalone(&self, arch: TargetArch) -> PathBuf {
+        let bin_stem = crate::read_standalone_bin_name(&self.p.crate_name)
+            .unwrap_or_else(|| format!("{}-standalone", self.p.crate_name));
+        self.dir
+            .join("standalone")
+            .join(arch.tag())
+            .join(format!("{bin_stem}.exe"))
+    }
+
+    /// The file or bundle a staged `fmt` has for `arch`, or `None` where
+    /// `fmt` isn't staged for that arch (AAX off the host arch, see
+    /// [`stage_aax`]).
+    fn expected(&self, fmt: PkgFormat, arch: TargetArch) -> Option<PathBuf> {
+        match fmt {
+            PkgFormat::Clap => Some(self.clap(arch)),
+            PkgFormat::Vst3 => Some(self.vst3(arch)),
+            PkgFormat::Vst2 => Some(self.vst2(arch)),
+            PkgFormat::External(e) => Some(self.external(e, arch)),
+            PkgFormat::Aax => (arch == TargetArch::host()).then(|| self.aax_wrapper(arch)),
+            PkgFormat::Standalone => Some(self.standalone(arch)),
+            PkgFormat::Au2 | PkgFormat::Au3 => None,
+        }
+    }
+}
+
+/// `--assemble-from`: fail unless `src` (one plugin's tree under `<DIR>`)
+/// has every selected format for every arch it's staged for, and - when
+/// the plugin ships factory presets - the preset payloads
+/// [`stage_windows_presets`] stages for them.
+fn check_assembled(
+    root: &Path,
+    p: &PluginDef,
+    formats: &[PkgFormat],
+    archs: &[TargetArch],
+    src: &Path,
+) -> Res {
+    let staged = Staged { dir: src, p };
+    for &fmt in formats {
+        for &arch in archs {
+            if let Some(path) = staged.expected(fmt, arch)
+                && !path.exists()
+            {
+                let label = format!("{} ({})", fmt.label(), arch.tag());
+                return Err(super::assemble::missing(p, &label, &path));
+            }
+        }
+        if let Some(presets) = staged_presets_dir(p, fmt, src) {
+            super::assemble::require_staged_presets(root, p, &presets)?;
+        }
+    }
+    Ok(())
 }
 
 /// Stage a single plugin for one architecture. Multi-arch packaging calls
@@ -670,7 +848,7 @@ fn stage_plugin(
                     root,
                     p,
                     config,
-                    &staging.join(&e.format).join(arch.tag()),
+                    &Staged { dir: staging, p }.external_dir(e, arch),
                     // Authenticode signing is a batched `signtool`
                     // pass over `signable` later; the macOS codesign
                     // identity has no meaning here.
@@ -713,9 +891,8 @@ fn stage_clap(
     if !dll.exists() {
         return Err(format!("Missing: {}", dll.display()).into());
     }
-    let dst_dir = staging.join("clap").join(arch.tag());
-    fs::create_dir_all(&dst_dir)?;
-    let dst = dst_dir.join(format!("{}.clap", p.file_stem()));
+    let dst = Staged { dir: staging, p }.clap(arch);
+    fs::create_dir_all(dst.parent().expect("a staged file has a parent"))?;
     fs::copy(&dll, &dst)?;
     Ok(dst)
 }
@@ -733,26 +910,25 @@ fn stage_standalone(
     staging: &Path,
     arch: TargetArch,
 ) -> std::result::Result<PathBuf, crate::CargoTruceError> {
-    let bin_stem = crate::read_standalone_bin_name(&p.crate_name)
-        .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
-    let exe_name = format!("{bin_stem}.exe");
+    let dst = Staged { dir: staging, p }.standalone(arch);
+    let exe_name = dst.file_name().expect("a staged file has a name");
+    let bin_stem = Path::new(exe_name).with_extension("");
 
     let built = truce_build::target_dir(root)
         .join(arch.triple())
         .join("release")
-        .join(&exe_name);
+        .join(exe_name);
     if !built.exists() {
         return Err(format!(
             "Standalone build produced no binary at {}. \
-             Make sure the plugin's Cargo.toml declares a [[bin]] target named '{bin_stem}'.",
-            built.display()
+             Make sure the plugin's Cargo.toml declares a [[bin]] target named '{}'.",
+            built.display(),
+            bin_stem.display()
         )
         .into());
     }
 
-    let dst_dir = staging.join("standalone").join(arch.tag());
-    fs::create_dir_all(&dst_dir)?;
-    let dst = dst_dir.join(&exe_name);
+    fs::create_dir_all(dst.parent().expect("a staged file has a parent"))?;
     fs::copy(&built, &dst)?;
     let version = crate::plugin_version(p, root)?;
     super::windows_manifest::embed_dpi_manifest(&dst, &version)?;
@@ -788,11 +964,9 @@ fn stage_vst3(
     if !dll.exists() {
         return Err(format!("Missing: {}", dll.display()).into());
     }
-    let bundle_root = staging.join("vst3");
-    let bundle = bundle_root.join(format!("{}.vst3", p.file_stem()));
-    let arch_dir = bundle.join("Contents").join(arch.vst3_bundle_subdir());
-    fs::create_dir_all(&arch_dir)?;
-    let inner = arch_dir.join(format!("{}.vst3", p.file_stem()));
+    let staged = Staged { dir: staging, p };
+    fs::create_dir_all(staged.vst3_arch_dir(arch))?;
+    let inner = staged.vst3(arch);
     fs::copy(&dll, &inner)?;
     Ok(inner)
 }
@@ -811,9 +985,8 @@ fn stage_vst2(
     if !dll.exists() {
         return Err(format!("Missing: {}", dll.display()).into());
     }
-    let dst_dir = staging.join("vst2").join(arch.tag());
-    fs::create_dir_all(&dst_dir)?;
-    let dst = dst_dir.join(format!("{}.dll", p.file_stem()));
+    let dst = Staged { dir: staging, p }.vst2(arch);
+    fs::create_dir_all(dst.parent().expect("a staged file has a parent"))?;
     fs::copy(&dll, &dst)?;
     Ok(dst)
 }
@@ -851,18 +1024,18 @@ fn stage_windows_presets(
     };
     let mut out = WindowsPresets::default();
 
+    let dir_for = |fmt| staged_presets_dir(p, fmt, staging).expect("a format with staged presets");
     if formats.contains(&PkgFormat::Clap) {
-        let dir = staging
-            .join("clap-presets")
-            .join(format!("{}.presets", p.file_stem()));
+        let dir = dir_for(PkgFormat::Clap);
         presets::emit_trucepreset_tree(&fp, &dir, false, &format!("{}-clap", p.bundle_id))?;
         out.clap = true;
     }
     if formats.contains(&PkgFormat::Vst3) {
         let payload = presets::vst3_preset_payload(&fp, p, config);
         out.vst3 = !payload.is_empty();
+        let vst3_dir = dir_for(PkgFormat::Vst3);
         for (rel, bytes) in &payload {
-            let dst = staging.join("vst3-presets").join(rel);
+            let dst = vst3_dir.join(rel);
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -877,33 +1050,50 @@ fn stage_windows_presets(
         // what `emit_standalone_factory` writes for `cargo truce run`
         // and the macOS bundle - the installer then drops it into
         // `{app}` beside the real `.exe`.
-        let bin_stem = crate::read_standalone_bin_name(&p.crate_name)
-            .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
-        let placeholder_exe = staging
-            .join("standalone-presets")
-            .join(format!("{bin_stem}.exe"));
+        let placeholder_exe = dir_for(PkgFormat::Standalone).with_extension("exe");
         presets::emit_standalone_factory(root, p, config, &placeholder_exe)?;
         out.standalone = true;
     }
     Ok(out)
 }
 
-/// Whether a plugin's CLAP / VST3 preset payloads are present in its
-/// staging dir (emitted by [`stage_windows_presets`]). Lets the suite
-/// renderer pick them up without threading per-plugin flags through.
-fn detect_windows_presets(p: &PluginDef, staging: &Path) -> WindowsPresets {
-    let bin_stem = crate::read_standalone_bin_name(&p.crate_name)
-        .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
+/// Where [`stage_windows_presets`] stages `fmt`'s factory presets in a
+/// plugin's tree, for the formats that carry them outside the bundle.
+fn staged_presets_dir(p: &PluginDef, fmt: PkgFormat, staging: &Path) -> Option<PathBuf> {
+    match fmt {
+        PkgFormat::Clap => Some(
+            staging
+                .join("clap-presets")
+                .join(format!("{}.presets", p.file_stem())),
+        ),
+        PkgFormat::Vst3 => Some(staging.join("vst3-presets")),
+        PkgFormat::Standalone => {
+            let bin_stem = crate::read_standalone_bin_name(&p.crate_name)
+                .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
+            Some(
+                staging
+                    .join("standalone-presets")
+                    .join(format!("{bin_stem}.presets")),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Which of the selected `formats`' preset payloads are present in a
+/// plugin's staging dir (emitted by [`stage_windows_presets`]). Lets the
+/// suite renderer pick them up without threading per-plugin flags
+/// through. A payload of an unselected format - an `--assemble-from`
+/// tree staged with more formats than this run packages - is ignored,
+/// since the installer defines no component for it.
+fn detect_windows_presets(p: &PluginDef, formats: &[PkgFormat], staging: &Path) -> WindowsPresets {
+    let staged = |fmt| {
+        formats.contains(&fmt) && staged_presets_dir(p, fmt, staging).is_some_and(|d| d.is_dir())
+    };
     WindowsPresets {
-        clap: staging
-            .join("clap-presets")
-            .join(format!("{}.presets", p.file_stem()))
-            .is_dir(),
-        vst3: staging.join("vst3-presets").is_dir(),
-        standalone: staging
-            .join("standalone-presets")
-            .join(format!("{bin_stem}.presets"))
-            .is_dir(),
+        clap: staged(PkgFormat::Clap),
+        vst3: staged(PkgFormat::Vst3),
+        standalone: staged(PkgFormat::Standalone),
     }
 }
 
@@ -929,11 +1119,9 @@ fn iss_preset_files(
         }
     };
     let mut out = String::new();
+    let dir_for = |fmt| staged_presets_dir(p, fmt, staging).expect("a format with staged presets");
     if presets.clap {
-        let src = staging
-            .join("clap-presets")
-            .join(format!("{}.presets", p.file_stem()))
-            .join("*");
+        let src = dir_for(PkgFormat::Clap).join("*");
         let name = iss_escape_quoted(&p.file_stem());
         let dest = format!("{}\\CLAP\\{name}.presets", scoped_cf(scope));
         out.push_str(&iss_dual_dest(
@@ -945,7 +1133,7 @@ fn iss_preset_files(
         ));
     }
     if presets.vst3 {
-        let src = staging.join("vst3-presets").join("*");
+        let src = dir_for(PkgFormat::Vst3).join("*");
         // System scope -> %PROGRAMDATA%, otherwise the user's Documents,
         // mirroring the runtime VST3 preset root.
         let dest = if matches!(scope, PkgScope::System) {
@@ -969,10 +1157,7 @@ fn iss_preset_files(
         // drops its presets.
         let bin_stem = crate::read_standalone_bin_name(&p.crate_name)
             .unwrap_or_else(|| format!("{}-standalone", p.crate_name));
-        let src = staging
-            .join("standalone-presets")
-            .join(format!("{bin_stem}.presets"))
-            .join("*");
+        let src = dir_for(PkgFormat::Standalone).join("*");
         let dest = format!("{{app}}\\{}.presets", iss_escape_quoted(&bin_stem));
         out.push_str(&iss_dual_dest(
             &iss_escape_path(&src),
@@ -1020,7 +1205,9 @@ fn stage_aax(
     }
 
     // Build the template .aaxplugin wrapper if it isn't there yet.
-    let template = tmp_aax_template().join("build/TruceAAXTemplate.aaxplugin");
+    let template = tmp_aax_template()
+        .join("build")
+        .join("TruceAAXTemplate.aaxplugin");
     if !template.exists() {
         if let Some(sdk_path) = resolve_aax_sdk_path() {
             eprintln!("AAX: building template with SDK at {}", sdk_path.display());
@@ -1053,21 +1240,16 @@ fn stage_aax(
         .into());
     }
 
-    let bundle_root = staging.join("aax");
-    let bundle = bundle_root.join(format!("{}.aaxplugin", p.file_stem()));
-    let contents = bundle.join("Contents");
-    let arch_dir = contents.join(arch.aax_bundle_subdir());
-    let resources_dir = contents.join("Resources");
-    fs::create_dir_all(&arch_dir)?;
-    fs::create_dir_all(&resources_dir)?;
-
-    let wrapper = arch_dir.join(format!("{}.aaxplugin", p.file_stem()));
+    let staged = Staged { dir: staging, p };
+    let wrapper = staged.aax_wrapper(arch);
     // Arch-tagged dylib so multi-arch bundles don't collide in Resources/.
     // The bridge C++ code scans Resources/*.dll via FindFirstFileA and loads
     // the first one whose arch matches the current process - arch tagging
     // in the filename is purely for storage; the binary's own arch header
     // determines what LoadLibrary accepts.
-    let resource_dll = resources_dir.join(format!("{}_aax_{}.dll", p.dylib_stem(), arch.tag()));
+    let resource_dll = staged.aax_resource_dll(arch);
+    fs::create_dir_all(staged.aax_arch_dir(arch))?;
+    fs::create_dir_all(resource_dll.parent().expect("a staged file has a parent"))?;
     fs::copy(&template, &wrapper)?;
     fs::copy(&dylib, &resource_dll)?;
 
@@ -1593,7 +1775,7 @@ fn write_icons_section(
 fn package_one_suite(
     config: &Config,
     suite: &crate::config::ResolvedSuite<'_>,
-    formats: &[PkgFormat],
+    formats: &PluginFormats,
     archs: &[TargetArch],
     plugins_root: &Path,
     suite_root: &Path,
@@ -1678,7 +1860,7 @@ fn package_one_suite(
 fn render_suite_iss(
     config: &Config,
     suite: &crate::config::ResolvedSuite<'_>,
-    formats: &[PkgFormat],
+    formats: &PluginFormats,
     archs: &[TargetArch],
     staging_root: &Path,
     version: &str,
@@ -1686,9 +1868,25 @@ fn render_suite_iss(
     scope: PkgScope,
 ) -> String {
     let universal = archs.len() > 1;
+    // Every format a member ships; each member's own list decides its
+    // components, files and shortcut.
+    let suite_formats: Vec<PkgFormat> = formats
+        .all()
+        .iter()
+        .copied()
+        .filter(|f| suite.plugins.iter().any(|p| formats.of(p).contains(f)))
+        .collect();
 
     let mut setup = String::new();
-    write_suite_setup_section(&mut setup, config, suite, formats, version, dist_dir, scope);
+    write_suite_setup_section(
+        &mut setup,
+        config,
+        suite,
+        &suite_formats,
+        version,
+        dist_dir,
+        scope,
+    );
     setup.push_str("\r\n");
 
     setup.push_str("[Types]\r\n");
@@ -1706,7 +1904,7 @@ fn render_suite_iss(
     for plugin in &suite.plugins {
         let prefix = sanitize_component_name(&plugin.name);
         let plugin_staging = staging_root.join(&plugin.bundle_id);
-        for fmt in formats {
+        for fmt in formats.of(plugin) {
             for &arch in archs {
                 let block = iss_files_block(
                     fmt,
@@ -1723,7 +1921,7 @@ fn render_suite_iss(
         // Factory presets staged for this member (CLAP sibling + VST3
         // tree); an external format's presets ride inside the bundle
         // its helper staged above.
-        let presets = detect_windows_presets(plugin, &plugin_staging);
+        let presets = detect_windows_presets(plugin, formats.of(plugin), &plugin_staging);
         setup.push_str(&iss_preset_files(
             plugin,
             &plugin_staging,
@@ -1738,10 +1936,11 @@ fn render_suite_iss(
     // host. The component clause keeps each shortcut tied to its
     // `<plugin>\standalone` component, so a partial install only emits
     // shortcuts for the plugins the user actually picked.
-    if formats.contains(&PkgFormat::Standalone) {
+    if suite_formats.contains(&PkgFormat::Standalone) {
         let prefixed_components: Vec<(String, String, String)> = suite
             .plugins
             .iter()
+            .filter(|plugin| formats.of(plugin).contains(&PkgFormat::Standalone))
             .map(|plugin| {
                 let prefix = sanitize_component_name(&plugin.name);
                 let bin_stem = crate::read_standalone_bin_name(&plugin.crate_name)
@@ -1773,7 +1972,7 @@ fn render_suite_iss(
     setup.push_str("[UninstallDelete]\r\n");
     for plugin in &suite.plugins {
         let prefix = sanitize_component_name(&plugin.name);
-        for fmt in formats {
+        for fmt in formats.of(plugin) {
             for line in iss_uninstall_lines(fmt, &plugin.name, scope, Some(&prefix)) {
                 setup.push_str(&line);
                 setup.push_str("\r\n");
@@ -1907,7 +2106,7 @@ fn write_suite_setup_section(
 fn write_suite_components_section(
     setup: &mut String,
     suite: &crate::config::ResolvedSuite<'_>,
-    formats: &[PkgFormat],
+    formats: &PluginFormats,
     archs: &[TargetArch],
     staging_root: &Path,
     scope: PkgScope,
@@ -1922,7 +2121,7 @@ fn write_suite_components_section(
             iss_escape_quoted(&plugin.name)
         );
         let plugin_staging = staging_root.join(&plugin.bundle_id);
-        for fmt in formats {
+        for fmt in formats.of(plugin) {
             let (suffix, desc, types) = iss_component_spec(fmt);
             let size =
                 component_install_size(fmt, plugin, &plugin_staging, archs, universal, scope);
@@ -2159,14 +2358,11 @@ fn iss_files_block(
             None => suffix.to_string(),
         }
     };
+    let staged = Staged { dir: staging, p };
 
     match fmt {
         PkgFormat::Clap => {
-            let src = staging
-                .join("clap")
-                .join(arch.tag())
-                .join(format!("{}.clap", p.file_stem()));
-            let src_quoted = iss_escape_path(&src);
+            let src_quoted = iss_escape_path(&staged.clap(arch));
             let dest = format!("{}\\CLAP", scoped_cf(scope));
             iss_dual_dest(
                 &src_quoted,
@@ -2182,12 +2378,7 @@ fn iss_files_block(
             // an ARM64 machine doesn't waste ~9MB on an x86_64-win sub-bundle
             // it won't load (x64 hosts running on ARM64 via emulation are not
             // a use case we're optimizing for here).
-            let src_dir = staging
-                .join("vst3")
-                .join(format!("{}.vst3", p.file_stem()))
-                .join("Contents")
-                .join(arch.vst3_bundle_subdir());
-            let src_glob = src_dir.join("*");
+            let src_glob = staged.vst3_arch_dir(arch).join("*");
             let src_quoted = iss_escape_path(&src_glob);
             // Dest is a real path - reuse the same `file_stem` the
             // source side (`format!("{}.vst3", p.file_stem())` above)
@@ -2212,11 +2403,7 @@ fn iss_files_block(
             // the doc keeps it system-only with `Check: IsAdminInstallMode`,
             // so end users in for-me-only mode simply don't receive VST2.
             // `--user` already filtered it out before render_iss is called.
-            let src = staging
-                .join("vst2")
-                .join(arch.tag())
-                .join(format!("{}.dll", p.file_stem()));
-            let src_quoted = iss_escape_path(&src);
+            let src_quoted = iss_escape_path(&staged.vst2(arch));
             iss_admin_only(
                 scope,
                 &src_quoted,
@@ -2228,11 +2415,7 @@ fn iss_files_block(
         }
         PkgFormat::External(e) => {
             let bundle = e.bundle_name_for(p);
-            let src_glob = staging
-                .join(&e.format)
-                .join(arch.tag())
-                .join(&bundle)
-                .join("*");
+            let src_glob = staged.external(e, arch).join("*");
             let src_quoted = iss_escape_path(&src_glob);
             let component = comp(&e.format);
             iss_external_dests(e, &iss_escape_quoted(&bundle), scope)
@@ -2262,21 +2445,12 @@ fn iss_files_block(
             // arches are skipped at stage time (see stage_aax); if the arch
             // subdir doesn't exist in staging, don't emit an .iss reference
             // to it - ISCC would fail on a missing Source otherwise.
-            let src_arch_dir = staging
-                .join("aax")
-                .join(format!("{}.aaxplugin", p.file_stem()))
-                .join("Contents")
-                .join(arch.aax_bundle_subdir());
+            let src_arch_dir = staged.aax_arch_dir(arch);
             if !src_arch_dir.exists() {
                 return String::new();
             }
             let src_arch_glob = src_arch_dir.join("*");
-            let resource_dll = staging
-                .join("aax")
-                .join(format!("{}.aaxplugin", p.file_stem()))
-                .join("Contents")
-                .join("Resources")
-                .join(format!("{}_aax_{}.dll", p.dylib_stem(), arch.tag()));
+            let resource_dll = staged.aax_resource_dll(arch);
             // Same path-component fix as VST3 above - AAX bundles
             // live at `{commoncf}\Avid\Audio\Plug-Ins\<stem>.aaxplugin`
             // and the install side uses `p.file_stem()`, so the

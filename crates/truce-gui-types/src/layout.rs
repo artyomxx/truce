@@ -851,14 +851,27 @@ impl GridLayout {
         // re-read the grid height. Report the requested height as the
         // canvas (see `refit_cols`); preserve the canvas width the
         // preceding `refit_cols` set rather than snapping it back to the
-        // cell-aligned grid width, and clamp to `max_size` so the editor
-        // stays self-enforcing regardless of host/WM behaviour.
-        let (_, grid_h) = self.compute_size();
+        // cell-aligned grid width, and clamp to `[min_snapped_size,
+        // max_size]` so the editor stays self-enforcing regardless of
+        // host/WM behaviour.
+        //
+        // Never taller than the request, though: a narrow width's wrapped
+        // content can need more than the minimum height, and growing to
+        // it would hand the host a size it didn't ask for - a host that
+        // pins the height (Reaper) reverts the grow, and the Linux
+        // standalone leaves its window short of the editor. The content
+        // is clipped at the bottom until the window is dragged taller.
+        let floor = self.min_snapped_size().1;
         self.height = if self.max_size.1 == u32::MAX {
-            target_h.max(grid_h)
+            target_h.max(floor)
         } else {
-            let max_h = self.max_snapped_size().1;
-            target_h.clamp(grid_h, max_h)
+            // The most rows allowed at the current column count, not
+            // `max_snapped_size`'s height: that also covers the narrowest
+            // layout's wrap, which at a wider width is empty canvas.
+            self.rows = self.max_size.1.max(1);
+            let (_, max_h) = self.compute_size();
+            self.rows = new_rows;
+            target_h.min(max_h).max(floor)
         };
         (self.width, self.height)
     }
@@ -875,24 +888,49 @@ impl GridLayout {
         (self.cell_size + GRID_GAP).round().max(1.0) as u32
     }
 
-    /// `Editor::min_size` value: the pixel size of the layout at
-    /// the smallest allowed `(cols, rows)` extent declared by
-    /// [`Self::min_size`]. Hosts see this via the format-specific
+    /// `Editor::min_size` value. Hosts see this via the format-specific
     /// resize-hint RPC (CLAP `gui_get_resize_hints`, VST3
-    /// `checkSizeConstraint`, etc.).
+    /// `checkSizeConstraint`, etc.) and the standalone as its window's
+    /// minimum track size.
+    ///
+    /// Each axis is its own minimum. The width is the layout's at the
+    /// fewest allowed columns. The height is the layout's at the *most*
+    /// allowed columns (and fewest rows): auto-flowed widgets wrap into
+    /// more rows as columns drop, so the narrowest layout is also the
+    /// tallest, and its height as the minimum would hold every width to
+    /// it - taller than the editor opens at. So this is a size the editor
+    /// accepts: at a narrow width [`Self::refit_rows`] takes it as given
+    /// and clips the wrapped content's bottom rows, rather than growing
+    /// past what the host asked for.
     #[must_use]
     pub fn min_snapped_size(&self) -> (u32, u32) {
-        let mut probe = self.clone();
-        probe.cols = self.min_size.0.max(1);
-        probe.rows = self.min_size.1.max(1);
-        probe.flow_and_size();
-        (probe.width, probe.height)
+        let min_rows = self.min_size.1.max(1);
+        let mut narrowest = self.clone();
+        narrowest.cols = self.min_size.0.max(1);
+        narrowest.rows = min_rows;
+        narrowest.flow_and_size();
+        let mut widest = self.clone();
+        widest.cols = if self.max_size.0 == u32::MAX {
+            64
+        } else {
+            self.max_size.0.max(narrowest.cols)
+        };
+        widest.rows = min_rows;
+        widest.flow_and_size();
+        (narrowest.width, widest.height.min(narrowest.height))
     }
 
     /// `Editor::max_size` value. `u32::MAX` per axis means "no
     /// cap" and probes at 64 cells - well past any plugin window
     /// a host would render, and small enough that the layout math
     /// doesn't overflow.
+    ///
+    /// The width is the layout's at the most allowed columns. The height
+    /// is the larger of that layout's at the most allowed rows and the
+    /// *narrowest* layout's: auto-flowed widgets wrap into more rows as
+    /// columns drop, so at the minimum width the content can need more
+    /// rows than `max_size` allows, and a maximum short of that would
+    /// clip it.
     #[must_use]
     pub fn max_snapped_size(&self) -> (u32, u32) {
         let cap = 64u32;
@@ -906,11 +944,15 @@ impl GridLayout {
         } else {
             self.max_size.1.max(1)
         };
-        let mut probe = self.clone();
-        probe.cols = cols;
-        probe.rows = rows;
-        probe.flow_and_size();
-        (probe.width, probe.height)
+        let mut widest = self.clone();
+        widest.cols = cols;
+        widest.rows = rows;
+        widest.flow_and_size();
+        let mut narrowest = self.clone();
+        narrowest.cols = self.min_size.0.max(1).min(cols);
+        narrowest.rows = rows;
+        narrowest.flow_and_size();
+        (widest.width, widest.height.max(narrowest.height))
     }
 
     /// Reflow against a column count derived from the requested
@@ -1349,6 +1391,53 @@ mod tests {
     }
 
     #[test]
+    fn min_height_is_not_taller_than_the_natural_layout() {
+        // Auto-flowed widgets wrap into more rows at fewer columns, so
+        // the narrowest layout is the tallest. The minimum height must
+        // not be that, or a window held to it can't be as short as the
+        // editor opens.
+        let g = GridLayout::build(vec![widgets(auto_widgets(12))])
+            .with_cols(6)
+            .resizable(true)
+            .min_size((2, 1))
+            .max_size((8, u32::MAX));
+        let (min_w, min_h) = g.min_snapped_size();
+        assert!(
+            min_w < g.width,
+            "min width {min_w} should be under the natural {}",
+            g.width
+        );
+        assert!(
+            min_h <= g.height,
+            "min height {min_h} exceeds the natural {}",
+            g.height
+        );
+    }
+
+    #[test]
+    fn the_minimum_size_is_one_the_editor_accepts() {
+        // The minimum height is the widest layout's. At the narrowest
+        // width the wrapped content needs more, but the editor takes the
+        // minimum as given and clips, rather than growing past what the
+        // host asked for (which a host pinning the height reverts).
+        let mut g = GridLayout::build(vec![widgets(auto_widgets(12))])
+            .with_cols(6)
+            .resizable(true)
+            .min_size((2, 1))
+            .max_size((8, u32::MAX));
+        let min = g.min_snapped_size();
+        let w = g.refit_cols(min.0).0;
+        let (_, h) = g.refit_rows(min.1);
+        let (_, content_h) = g.compute_size();
+        assert_eq!(g.cols, 2);
+        assert_eq!((w, h), min);
+        assert!(
+            content_h > min.1,
+            "2 columns of 12 widgets should need more than the minimum height"
+        );
+    }
+
+    #[test]
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
@@ -1391,6 +1480,25 @@ mod tests {
             g.width > two_col_w,
             "resizable layout keeps declared-cols width extension"
         );
+    }
+
+    /// At its widest, a grid can't be dragged past `max_size`'s rows:
+    /// the host's maximum also covers the narrowest layout's wrap, but at
+    /// the widest width that would be empty canvas below the grid.
+    #[test]
+    fn refit_rows_caps_at_max_rows_for_the_current_width() {
+        let mut g = GridLayout::build(vec![widgets(auto_widgets(12))])
+            .with_cols(8)
+            .resizable(true)
+            .min_size((2, 1))
+            .max_size((8, 3));
+        let max = g.max_snapped_size();
+        g.refit_cols(max.0);
+        let mut at_max_rows = g.clone();
+        at_max_rows.rows = 3;
+        let (_, grid_h) = at_max_rows.compute_size();
+        assert!(grid_h < max.1, "the envelope covers the narrow wrap");
+        assert_eq!(g.refit_rows(100_000).1, grid_h);
     }
 
     #[test]
@@ -1440,6 +1548,32 @@ mod tests {
         let nat_h = g.height;
         let (_, snapped) = g.refit_rows(nat_h);
         assert_eq!(snapped, nat_h, "resize to natural height must round-trip");
+    }
+
+    #[test]
+    fn bounded_rows_at_the_narrowest_width_keep_the_content() {
+        // 12 auto-flowed widgets need 6 rows at 2 columns, past the
+        // 3-row maximum: the narrowest layout outgrows `max_size`'s rows.
+        // Resizing there mustn't panic clamping between bounds that cross,
+        // a short request takes the minimum height, and the maximum still
+        // lets the window grow to fit the content.
+        let mut g = GridLayout::build(vec![widgets(auto_widgets(12))])
+            .with_cols(6)
+            .resizable(true)
+            .min_size((2, 1))
+            .max_size((8, 3));
+        let (min_w, min_h) = g.min_snapped_size();
+        let (_, max_h) = g.max_snapped_size();
+        let _ = g.refit_cols(min_w);
+        let (_, h) = g.refit_rows(1);
+        let (_, content_h) = g.compute_size();
+        assert_eq!(h, min_h);
+        assert!(
+            max_h >= content_h,
+            "max height {max_h} under the content {content_h}"
+        );
+        let (_, h) = g.refit_rows(100_000);
+        assert_eq!(h, max_h);
     }
 
     #[test]

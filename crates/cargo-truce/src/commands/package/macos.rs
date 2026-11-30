@@ -4,6 +4,7 @@
 #![cfg(target_os = "macos")]
 
 use super::PkgFormat;
+use super::formats::PluginFormats;
 use super::stage::{
     ExtraComponent, build_preset_component, generate_distribution_xml, stage_aax, stage_au2,
     stage_au3, stage_clap, stage_external_packaged, stage_standalone, stage_vst2, stage_vst3,
@@ -16,9 +17,8 @@ use crate::preset_codec::xml_escape;
 use crate::{
     CLAP_EXPORTS, Config, MacArch, PluginDef, Res, VST2_EXPORTS, VST3_EXPORTS,
     cargo_build_multi_arch, cargo_build_multi_arch_with_profile, copy_dir_recursive,
-    deployment_target, detect_default_features, link_macos_bundle, lipo_into, load_config,
-    project_root, read_workspace_version, release_bundle_bin, release_lib_for_target,
-    release_static_for_target,
+    deployment_target, link_macos_bundle, lipo_into, load_config, project_root,
+    read_workspace_version, release_bundle_bin, release_lib_for_target, release_static_for_target,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -83,12 +83,19 @@ fn packaging_workers() -> usize {
         .min(8)
 }
 
-pub(crate) fn cmd_package_macos(args: &[String], selection: &super::SuiteSelection) -> Res {
+pub(crate) fn cmd_package_macos(
+    args: &[String],
+    selection: &super::SuiteSelection,
+    assemble_from: Option<&Path>,
+) -> Res {
     let config = load_config()?;
     let root = project_root();
     let dt = &deployment_target();
 
     let parsed = parse_package_args(args)?;
+    if assemble_from.is_some() {
+        parsed.check_assemble_flags()?;
+    }
 
     let target_cpu = parsed
         .target_cpu_arg
@@ -119,22 +126,6 @@ pub(crate) fn cmd_package_macos(args: &[String], selection: &super::SuiteSelecti
         vec![MacArch::X86_64, MacArch::Arm64]
     };
     let universal = archs.len() > 1;
-
-    let formats = resolve_formats(parsed.format_str.as_deref(), &config)?;
-    if formats.is_empty() {
-        return Err("no formats to package".into());
-    }
-    // AAX / AU v3 / standalone are system-only on macOS; a `--user`
-    // package that includes one still needs the localSystem domain to
-    // install it, so widen the installer scope to System. The `.pkg`
-    // filename keeps the requested scope's suffix (see `run_productbuild`)
-    // so CI scripts still find it.
-    let effective_scope =
-        if scope == PkgScope::User && formats.iter().any(PkgFormat::is_system_only_on_macos) {
-            PkgScope::System
-        } else {
-            scope
-        };
 
     let all_plugins: Vec<&PluginDef> =
         crate::commands::pick_plugins(&config, parsed.plugin_filter.as_deref())?;
@@ -177,24 +168,33 @@ pub(crate) fn cmd_package_macos(args: &[String], selection: &super::SuiteSelecti
     // With `--suite <name>`, build only that suite's members (and their
     // per-plugin installers) instead of every plugin; without it, build
     // everything.
-    let plugins: Vec<&PluginDef> = if selection.only_suites.is_empty() {
-        all_plugins
-    } else {
-        let mut seen = std::collections::HashSet::new();
-        let narrowed: Vec<&PluginDef> = suites
-            .iter()
-            .flat_map(|s| s.plugins.iter().copied())
-            .filter(|p| seen.insert(p.bundle_id.clone()))
-            .collect();
-        eprintln!(
-            "Limiting to {} plugin{} for the selected suite(s).",
-            narrowed.len(),
-            if narrowed.len() == 1 { "" } else { "s" }
-        );
-        narrowed
-    };
+    let plugins = super::suite_members(selection, parsed.plugin_filter.is_some(), &suites)
+        .unwrap_or(all_plugins);
 
-    build_all_formats(&root, &config, &plugins, &archs, dt, &formats, universal)?;
+    // Each plugin's formats; `formats` is every format any of them ships.
+    let plugin_formats =
+        resolve_plugin_formats(&root, &plugins, parsed.format_str.as_deref(), &config)?;
+    let formats = plugin_formats.all().to_vec();
+    if formats.is_empty() {
+        return Err("no formats to package".into());
+    }
+    if let Some(from) = assemble_from {
+        eprintln!(
+            "Assembling from already-built bundles in {}: no build, and the bundles are \
+             packaged as found (not re-signed).",
+            from.display()
+        );
+    } else {
+        build_all_formats(
+            &root,
+            &config,
+            &plugins,
+            &archs,
+            dt,
+            &plugin_formats,
+            universal,
+        )?;
+    }
 
     let dist_dir = truce_build::target_dir(&root).join("dist");
     fs::create_dir_all(&dist_dir)?;
@@ -206,16 +206,38 @@ pub(crate) fn cmd_package_macos(args: &[String], selection: &super::SuiteSelecti
 
     let opts = PackageOpts {
         config: &config,
-        formats: &formats,
+        plugin_formats: &plugin_formats,
         scope,
-        effective_scope,
         version: &version,
         no_notarize: parsed.no_notarize,
         no_pace_sign: parsed.no_pace_sign,
         universal,
+        assemble_from,
+        // Assembled trees get a staging root of their own, so a `<DIR>`
+        // that is a previous run's `plugin/` staging is never the copy's
+        // target.
+        staging_root: truce_build::target_dir(&root).join(if assemble_from.is_some() {
+            "package/macos/assemble"
+        } else {
+            "package/macos/plugin"
+        }),
     };
     let need_components_only = !selection.want_per_plugin() && !suites.is_empty();
     let workers = packaging_workers();
+
+    if parsed.no_installer {
+        parallel_for(
+            &plugins,
+            workers,
+            |p| p.name.clone(),
+            |p| stage_plugin_only(&root, p, &opts),
+        )?;
+        eprintln!(
+            "\nSkipped the installers (--no-installer). Staged trees in {}",
+            opts.staging_root.display()
+        );
+        return Ok(());
+    }
 
     // Per-plugin pipelines run concurrently; output from different plugins
     // interleaves. The pool joins before suite wrapping, which needs every
@@ -256,6 +278,86 @@ pub(crate) fn cmd_package_macos(args: &[String], selection: &super::SuiteSelecti
     Ok(())
 }
 
+/// Fill `staging` with `p`'s signed bundles, one per format: staged from
+/// the build, or with `--assemble-from` copied as found from
+/// `<DIR>/<bundle_id>/` after checking every format is there.
+fn stage_plugin_formats(
+    root: &Path,
+    p: &PluginDef,
+    o: &PackageOpts,
+    staging: &Path,
+    plugin_formats: &[PkgFormat],
+) -> Res {
+    if let Some(from) = o.assemble_from {
+        let src = super::assemble::plugin_dir(from, p)?;
+        for fmt in plugin_formats {
+            let bundle = src.join(fmt.bundle_name(p));
+            if !bundle.exists() {
+                return Err(super::assemble::missing(p, fmt.label(), &bundle));
+            }
+        }
+        if plugin_formats.contains(&PkgFormat::Vst3) {
+            super::assemble::require_staged_presets(root, p, &src.join(VST3_PRESETS_DIR))?;
+        }
+        return super::assemble::copy_into_staging(&src, staging);
+    }
+
+    let _ = fs::remove_dir_all(staging);
+    fs::create_dir_all(staging)?;
+    for fmt in plugin_formats {
+        eprintln!("  Staging {}...", fmt.label());
+        // macOS package staging reads from `target/release/` after lipo
+        // has produced a universal Mach-O at the canonical path; pass
+        // None so `release_lib_for_target` resolves there.
+        let result = match fmt {
+            PkgFormat::Clap => stage_clap(
+                root,
+                p,
+                o.config,
+                staging,
+                &crate::application_identity(),
+                None,
+            ),
+            PkgFormat::Vst3 => stage_vst3(root, p, o.config, staging, None),
+            PkgFormat::Vst2 => stage_vst2(root, p, o.config, staging, None).map(|_| ()),
+            // The staged bundle is already codesigned; macOS packaging
+            // has no use for the returned paths.
+            PkgFormat::External(e) => stage_external_packaged(
+                e,
+                root,
+                p,
+                o.config,
+                staging,
+                &crate::application_identity(),
+                None,
+            )
+            .map(|_| ()),
+            PkgFormat::Au2 => stage_au2(root, p, o.config, staging),
+            PkgFormat::Au3 => stage_au3(root, p, o.config, staging),
+            PkgFormat::Aax => stage_aax(root, p, o.config, staging, o.universal, o.no_pace_sign),
+            PkgFormat::Standalone => stage_standalone(root, p, o.config, staging),
+        };
+        match result {
+            Ok(()) => eprintln!("    ok"),
+            Err(e) => {
+                eprintln!("    FAILED: {e}");
+                return Err(e);
+            }
+        }
+    }
+    stage_vst3_presets(root, p, o, staging)
+}
+
+/// `--no-installer`: stage `p`'s tree - signed bundles and VST3 presets,
+/// the layout `--assemble-from` reads - and stop before any pkgbuild.
+fn stage_plugin_only(root: &Path, p: &PluginDef, o: &PackageOpts) -> Res {
+    eprintln!("\nStaging: {}", p.name);
+    let staging = o.staging_root.join(&p.bundle_id);
+    stage_plugin_formats(root, p, o, &staging, o.plugin_formats.of(p))?;
+    eprintln!("  Staged at {}", staging.display());
+    Ok(())
+}
+
 /// Run only the staging + per-format pkgbuild steps of the
 /// per-plugin pipeline. Used by suite-wrapping when the user has
 /// `--no-per-plugin` set: we still need the component .pkgs as
@@ -268,55 +370,10 @@ pub(crate) fn cmd_package_macos(args: &[String], selection: &super::SuiteSelecti
 fn stage_components_only(root: &Path, p: &PluginDef, o: &PackageOpts) -> Res {
     eprintln!("\nComponents for: {}", p.name);
 
-    let staging = truce_build::target_dir(root)
-        .join("package/macos/plugin")
-        .join(&p.bundle_id);
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging)?;
+    let staging = o.staging_root.join(&p.bundle_id);
 
-    let plugin_formats = formats_for_plugin(o.formats, p);
-
-    for fmt in &plugin_formats {
-        eprintln!("  Staging {}...", fmt.label());
-        // macOS package staging reads from `target/release/` after lipo
-        // has produced a universal Mach-O at the canonical path; pass
-        // None so `release_lib_for_target` resolves there.
-        let result = match fmt {
-            PkgFormat::Clap => stage_clap(
-                root,
-                p,
-                o.config,
-                &staging,
-                &crate::application_identity(),
-                None,
-            ),
-            PkgFormat::Vst3 => stage_vst3(root, p, o.config, &staging, None),
-            PkgFormat::Vst2 => stage_vst2(root, p, o.config, &staging, None).map(|_| ()),
-            // The staged bundle is already codesigned; macOS packaging
-            // has no use for the returned paths.
-            PkgFormat::External(e) => stage_external_packaged(
-                e,
-                root,
-                p,
-                o.config,
-                &staging,
-                &crate::application_identity(),
-                None,
-            )
-            .map(|_| ()),
-            PkgFormat::Au2 => stage_au2(root, p, o.config, &staging),
-            PkgFormat::Au3 => stage_au3(root, p, o.config, &staging),
-            PkgFormat::Aax => stage_aax(root, p, o.config, &staging, o.universal, o.no_pace_sign),
-            PkgFormat::Standalone => stage_standalone(root, p, o.config, &staging),
-        };
-        match result {
-            Ok(()) => eprintln!("    ok"),
-            Err(e) => {
-                eprintln!("    FAILED: {e}");
-                return Err(e);
-            }
-        }
-    }
+    let plugin_formats = o.plugin_formats.of(p).to_vec();
+    stage_plugin_formats(root, p, o, &staging, &plugin_formats)?;
 
     let components_dir = staging.join("components");
     // Wipe the components dir before rebuilding so a previous run's
@@ -335,7 +392,7 @@ fn stage_components_only(root: &Path, p: &PluginDef, o: &PackageOpts) -> Res {
     }
     // VST3 presets ride as their own component; the suite distribution
     // picks it up via `vst3_preset_descriptor`.
-    build_vst3_preset_component(root, p, o, &staging, &components_dir)?;
+    build_vst3_preset_component(p, o, &staging, &components_dir)?;
     Ok(())
 }
 
@@ -362,10 +419,7 @@ fn package_one_suite(
     fs::create_dir_all(&components_dir)?;
 
     for plugin in &suite.plugins {
-        let plugin_components = truce_build::target_dir(root)
-            .join("package/macos/plugin")
-            .join(&plugin.bundle_id)
-            .join("components");
+        let plugin_components = o.staging_root.join(&plugin.bundle_id).join("components");
         if !plugin_components.exists() {
             return Err(format!(
                 "suite '{}': missing component .pkgs for {} at {}. \
@@ -395,16 +449,20 @@ fn package_one_suite(
     let extras_by_plugin: Vec<Vec<ExtraComponent>> = suite
         .plugins
         .iter()
-        .map(|p| vst3_preset_descriptor(root, p, o).map(|d| d.into_iter().collect()))
-        .collect::<Result<_, _>>()?;
+        .map(|p| {
+            vst3_preset_descriptor(p, o, &o.staging_root.join(&p.bundle_id))
+                .into_iter()
+                .collect()
+        })
+        .collect();
     let dist_xml = generate_suite_distribution_xml(
         suite,
         &o.config.vendor.id,
-        o.formats,
+        o.plugin_formats,
         &extras_by_plugin,
         suite_version,
         Some(&o.config.macos.packaging),
-        o.effective_scope,
+        o.effective_scope(&suite.plugins),
     );
     let dist_xml_path = suite_staging.join("distribution.xml");
     fs::write(&dist_xml_path, &dist_xml)?;
@@ -467,8 +525,9 @@ fn package_one_suite(
         .plugins
         .iter()
         .flat_map(|plugin| {
-            formats_for_plugin(o.formats, plugin)
-                .into_iter()
+            o.plugin_formats
+                .of(plugin)
+                .iter()
                 .map(move |fmt| format!("{}-{}.pkg", plugin.file_stem(), fmt.label()))
         })
         .collect();
@@ -496,7 +555,7 @@ fn package_one_suite(
 fn generate_suite_distribution_xml(
     suite: &crate::config::ResolvedSuite<'_>,
     vendor_id: &str,
-    formats: &[PkgFormat],
+    formats: &PluginFormats,
     extras_by_plugin: &[Vec<ExtraComponent>],
     version: &str,
     resources: Option<&crate::config::MacosPackagingConfig>,
@@ -514,16 +573,16 @@ fn generate_suite_distribution_xml(
     // the top level. Nesting them silently drops the inner pkg-refs and
     // productbuild produces an empty (~2 KB) installer with no payload.
     for (plugin, extras) in suite.plugins.iter().zip(extras_by_plugin) {
-        // A binless plugin has no Standalone component; keep it out of
-        // this member's outline + pkg-refs so productbuild doesn't
-        // reference a `.pkg` that was never built.
-        let member_formats = formats_for_plugin(formats, plugin);
+        // Only this member's formats: a binless plugin has no Standalone
+        // component, so productbuild mustn't reference a `.pkg` that was
+        // never built.
+        let member_formats = formats.of(plugin);
         // AU v3's app is the standalone host when this member ships a
         // standalone bin (the Standalone format is collapsed into it).
         let au3_is_standalone_host = crate::read_standalone_bin_name(&plugin.crate_name).is_some();
         let outer_id = sanitize_id(&plugin.bundle_id);
         let _ = writeln!(outline, "        <line choice=\"{outer_id}\">");
-        for fmt in &member_formats {
+        for fmt in member_formats {
             let inner_id = format!("{outer_id}-{}", fmt.pkg_id_suffix());
             let _ = writeln!(outline, "            <line choice=\"{inner_id}\"/>");
         }
@@ -538,7 +597,7 @@ fn generate_suite_distribution_xml(
             plugin_name = xml_escape(&plugin.name),
         );
 
-        for fmt in &member_formats {
+        for fmt in member_formats {
             let inner_id = format!("{outer_id}-{}", fmt.pkg_id_suffix());
             let pkg_id = format!("{vendor_id}.{}.{}", plugin.bundle_id, fmt.pkg_id_suffix());
             let component_file = format!("{}-{}.pkg", plugin.file_stem(), fmt.label());
@@ -643,6 +702,8 @@ fn sanitize_id(s: &str) -> String {
 }
 
 /// Parsed CLI flags for `cargo truce package` on macOS.
+// Sparse independent CLI flags; bitflags would just add ceremony.
+#[allow(clippy::struct_excessive_bools)]
 struct PackageArgs {
     plugin_filter: Option<String>,
     format_str: Option<String>,
@@ -652,6 +713,22 @@ struct PackageArgs {
     no_pace_sign: bool,
     cli_scope: Option<PkgScope>,
     target_cpu_arg: Option<String>,
+    /// Stage each plugin's tree (signed bundles, VST3 presets) and stop:
+    /// the layout `--assemble-from` reads.
+    no_installer: bool,
+}
+
+impl PackageArgs {
+    /// Reject the flags `--assemble-from` makes meaningless.
+    fn check_assemble_flags(&self) -> Res {
+        if self.no_installer {
+            return Err("--assemble-from makes the installer; drop --no-installer".into());
+        }
+        if self.target_cpu_arg.is_some() {
+            return Err("--assemble-from doesn't build, so --target-cpu has no effect".into());
+        }
+        Ok(())
+    }
 }
 
 fn parse_package_args(args: &[String]) -> Result<PackageArgs, crate::CargoTruceError> {
@@ -663,6 +740,7 @@ fn parse_package_args(args: &[String]) -> Result<PackageArgs, crate::CargoTruceE
     let mut no_pace_sign = false;
     let mut cli_scope: Option<PkgScope> = None;
     let mut target_cpu_arg: Option<String> = None;
+    let mut no_installer = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -682,10 +760,9 @@ fn parse_package_args(args: &[String]) -> Result<PackageArgs, crate::CargoTruceE
             "--user" => set_cli_scope(&mut cli_scope, PkgScope::User)?,
             "--system" => set_cli_scope(&mut cli_scope, PkgScope::System)?,
             "--ask" => set_cli_scope(&mut cli_scope, PkgScope::Ask)?,
-            // `--universal` is the default on macOS; `--no-installer` is a
-            // Windows-only flag. Accept both as no-ops so cross-platform CI
-            // scripts that also hit Windows keep working.
-            "--universal" | "--no-installer" => {}
+            // `--universal` is the default on macOS; accepted as a no-op.
+            "--universal" => {}
+            "--no-installer" => no_installer = true,
             "--host-only" => host_only = true,
             "--arch" => {
                 let value = crate::util::arg_value(args, &mut i, "--arch")?;
@@ -715,49 +792,42 @@ fn parse_package_args(args: &[String]) -> Result<PackageArgs, crate::CargoTruceE
         no_pace_sign,
         cli_scope,
         target_cpu_arg,
+        no_installer,
     })
 }
 
-/// Resolve the format list from CLI > toml > feature-detection.
-fn resolve_formats(
+/// Each of `plugins`' formats, as a macOS `.pkg` can ship them: helper
+/// formats with no macOS `.pkg` layout dropped, and a plugin's standalone
+/// folded into its AU v3 app when it ships both.
+fn resolve_plugin_formats(
+    root: &Path,
+    plugins: &[&PluginDef],
     format_str: Option<&str>,
     config: &Config,
-) -> Result<Vec<PkgFormat>, crate::CargoTruceError> {
-    let fmts = if let Some(s) = format_str {
-        PkgFormat::parse_list(s)?
-    } else if !config.packaging.formats.is_empty() {
-        PkgFormat::parse_list(&config.packaging.formats.join(","))?
-    } else {
-        let available = detect_default_features();
-        let mut fmts = Vec::new();
-        if available.contains("clap") {
-            fmts.push(PkgFormat::Clap);
-        }
-        if available.contains("vst3") {
-            fmts.push(PkgFormat::Vst3);
-        }
-        if available.contains("vst2") {
-            fmts.push(PkgFormat::Vst2);
-        }
-        if available.contains("au") {
-            fmts.push(PkgFormat::Au2);
-            fmts.push(PkgFormat::Au3);
-        }
-        if available.contains("aax") {
-            fmts.push(PkgFormat::Aax);
-        }
-        if available.contains("standalone") {
-            fmts.push(PkgFormat::Standalone);
-        }
-        fmts.extend(
-            crate::external::defaults_for(&available)?
-                .into_iter()
-                .map(PkgFormat::External),
-        );
-        fmts
-    };
+) -> Result<PluginFormats, crate::CargoTruceError> {
+    let requested = requested_formats(format_str, config)?;
+    let mut plugin_formats = PluginFormats::resolve(root, plugins, requested.as_deref(), |all| {
+        Ok(drop_unpackageable_externals(all))
+    })?;
+    plugin_formats.adjust_each(drop_standalone_if_au3);
+    Ok(plugin_formats)
+}
 
-    Ok(drop_unpackageable_externals(drop_standalone_if_au3(fmts)))
+/// `--formats`, else `[packaging] formats` from truce.toml; `None` when
+/// neither is set, so each plugin takes its own default features.
+fn requested_formats(
+    format_str: Option<&str>,
+    config: &Config,
+) -> Result<Option<Vec<PkgFormat>>, crate::CargoTruceError> {
+    if let Some(s) = format_str {
+        Ok(Some(PkgFormat::parse_list(s)?))
+    } else if !config.packaging.formats.is_empty() {
+        Ok(Some(PkgFormat::parse_list(
+            &config.packaging.formats.join(","),
+        )?))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Drop every external format whose helper declares no `macos_pkg`
@@ -798,20 +868,6 @@ fn drop_standalone_if_au3(mut fmts: Vec<PkgFormat>) -> Vec<PkgFormat> {
     fmts
 }
 
-/// The package formats that actually apply to `p`. Standalone is dropped
-/// for plugins that declare no standalone `[[bin]]` (MIDI / utility
-/// examples): they can't run as a desktop app, so they get no Standalone
-/// component or installer choice. AU v3 still ships for them - as a stub
-/// app - so it is never filtered here.
-fn formats_for_plugin(formats: &[PkgFormat], p: &PluginDef) -> Vec<PkgFormat> {
-    let has_standalone = crate::read_standalone_bin_name(&p.crate_name).is_some();
-    formats
-        .iter()
-        .filter(|f| **f != PkgFormat::Standalone || has_standalone)
-        .copied()
-        .collect()
-}
-
 /// Drive Step 1 of the packaging pipeline: per-arch builds + lipo for
 /// every requested format. Stage functions read from the canonical
 /// `target/release/lib{stem}_{fmt}.dylib` paths populated here and
@@ -822,32 +878,36 @@ fn build_all_formats(
     plugins: &[&PluginDef],
     archs: &[MacArch],
     dt: &str,
-    formats: &[PkgFormat],
+    plugin_formats: &PluginFormats,
     universal: bool,
 ) -> Res {
+    // Each build covers only the plugins packaged in that format.
+    let with = |f: PkgFormat| plugin_formats.plugins_with(plugins, f);
+    let formats = plugin_formats.all();
     if formats.contains(&PkgFormat::Clap) {
-        build_and_lipo_format(root, plugins, archs, dt, BuildFormat::Clap)?;
+        build_and_lipo_format(root, &with(PkgFormat::Clap), archs, dt, BuildFormat::Clap)?;
     }
     if formats.contains(&PkgFormat::Vst3) {
-        build_and_lipo_format(root, plugins, archs, dt, BuildFormat::Vst3)?;
+        build_and_lipo_format(root, &with(PkgFormat::Vst3), archs, dt, BuildFormat::Vst3)?;
     }
     if formats.contains(&PkgFormat::Vst2) {
-        build_and_lipo_format(root, plugins, archs, dt, BuildFormat::Vst2)?;
+        build_and_lipo_format(root, &with(PkgFormat::Vst2), archs, dt, BuildFormat::Vst2)?;
     }
-    for f in formats {
+    for &f in formats {
         if let PkgFormat::External(e) = f {
-            build_and_lipo_format(root, plugins, archs, dt, BuildFormat::External(e))?;
+            build_and_lipo_format(root, &with(f), archs, dt, BuildFormat::External(e))?;
         }
     }
     if formats.contains(&PkgFormat::Au2) {
-        build_and_lipo_format(root, plugins, archs, dt, BuildFormat::Au2)?;
+        build_and_lipo_format(root, &with(PkgFormat::Au2), archs, dt, BuildFormat::Au2)?;
     }
     if formats.contains(&PkgFormat::Aax) {
-        build_and_lipo_format(root, plugins, archs, dt, BuildFormat::Aax)?;
+        let aax = with(PkgFormat::Aax);
+        build_and_lipo_format(root, &aax, archs, dt, BuildFormat::Aax)?;
         // Apple-sign + assemble the .aaxplugin bundle once we have the
         // universal Rust dylib. PACE wrap happens later in stage_aax
         // against the staging copy.
-        for p in plugins {
+        for p in aax {
             crate::commands::install::aax::emit_aax_bundle(root, p, config, universal)?;
         }
     }
@@ -859,12 +919,13 @@ fn build_all_formats(
         // AU2 and AU3 share `--features au` byte-for-byte. When AU2 was
         // built first in this same run, the universal `lib<stem>_au.dylib`
         // is already on disk - let AU3 reuse it instead of re-running
-        // cargo + lipo for an identical artifact.
+        // cargo + lipo for an identical artifact. Both come from the
+        // `au` feature, so a plugin has AU v3 exactly when it has AU v2.
         let reuse_au_artifacts = formats.contains(&PkgFormat::Au2);
         crate::commands::install::au_v3::emit_au_v3_bundle(
             root,
             config,
-            plugins,
+            &with(PkgFormat::Au3),
             archs,
             reuse_au_artifacts,
         )?;
@@ -874,7 +935,7 @@ fn build_all_formats(
         // outputs land at `target/<triple>/release/<bin>` rather than
         // `lib<stem>_<feature>.dylib`, so it doesn't fit the shared
         // `build_and_lipo_format` shape.
-        build_and_lipo_standalone(root, plugins, archs, dt)?;
+        build_and_lipo_standalone(root, &with(PkgFormat::Standalone), archs, dt)?;
     }
     Ok(())
 }
@@ -1007,19 +1068,45 @@ pub(crate) fn build_and_lipo_standalone(
 #[allow(clippy::struct_excessive_bools)]
 struct PackageOpts<'a> {
     config: &'a Config,
-    formats: &'a [PkgFormat],
+    /// Each plugin's formats.
+    plugin_formats: &'a PluginFormats,
     /// The developer-requested scope. Drives the `.pkg` filename suffix
-    /// so a build's output name stays stable regardless of widening.
+    /// so a build's output name stays stable regardless of widening
+    /// ([`Self::effective_scope`]).
     scope: PkgScope,
-    /// The requested scope, widened to System when the package contains
-    /// a system-only format (AAX / AU v3 / standalone) that a `--user`
-    /// installer's domains couldn't reach. Drives the distribution.xml
-    /// domains + per-component auth.
-    effective_scope: PkgScope,
     version: &'a str,
     no_notarize: bool,
     no_pace_sign: bool,
     universal: bool,
+    /// `--assemble-from <DIR>`: copy each plugin's bundles from
+    /// `<DIR>/<bundle_id>/` instead of staging (and signing) them.
+    assemble_from: Option<&'a Path>,
+    /// Where each plugin's staging tree lives, `<root>/<bundle_id>/`.
+    staging_root: PathBuf,
+}
+
+impl PackageOpts<'_> {
+    /// The scope an installer of `plugins` is built for: the requested
+    /// one, widened to System when a `--user` installer would carry a
+    /// format that is system-only on macOS (AAX / AU v3 / standalone),
+    /// which its domains couldn't reach. Per installer, from its own
+    /// plugins' formats, so one plugin's AAX doesn't widen another's.
+    /// Drives the distribution.xml domains and per-component auth; the
+    /// `.pkg` filename keeps the requested scope's suffix (see
+    /// `run_productbuild`) so CI scripts still find it.
+    fn effective_scope(&self, plugins: &[&PluginDef]) -> PkgScope {
+        let system_only = plugins.iter().any(|p| {
+            self.plugin_formats
+                .of(p)
+                .iter()
+                .any(PkgFormat::is_system_only_on_macos)
+        });
+        if self.scope == PkgScope::User && system_only {
+            PkgScope::System
+        } else {
+            self.scope
+        }
+    }
 }
 
 /// Stage signed bundles, run pkgbuild per format, then productbuild
@@ -1036,68 +1123,71 @@ fn au3_appex_id(config: &Config, p: &PluginDef) -> String {
     format!("{}.{}.v3.ext", config.vendor.id, p.bundle_id)
 }
 
-/// A preset file tree as `(relative path -> bytes)`.
-type PresetPayload = Vec<(PathBuf, Vec<u8>)>;
+/// Where a plugin's out-of-bundle VST3 factory presets are staged:
+/// `<staging>/vst3-presets/<Vendor>/<Plugin>/*.vstpreset`, the tree the
+/// presets component installs under `/Library/Audio/Presets`. Staged
+/// with the bundles (and copied with them by `--assemble-from`), so the
+/// installer is built from the staged tree and never needs the build's
+/// parameter metadata to resolve field-name preset keys.
+const VST3_PRESETS_DIR: &str = "vst3-presets";
 
-/// The VST3 preset payload for `p`, or `None` when VST3 isn't selected
-/// or the plugin ships no presets.
-fn vst3_preset_payload_for(
-    root: &Path,
-    p: &PluginDef,
-    o: &PackageOpts,
-) -> Result<Option<PresetPayload>, crate::CargoTruceError> {
-    if !o.formats.contains(&PkgFormat::Vst3) {
-        return Ok(None);
+/// Write `p`'s VST3 preset tree into `staging` when VST3 is selected and
+/// the plugin ships presets.
+fn stage_vst3_presets(root: &Path, p: &PluginDef, o: &PackageOpts, staging: &Path) -> Res {
+    if !o.plugin_formats.of(p).contains(&PkgFormat::Vst3) {
+        return Ok(());
     }
     let Some(fp) = presets::load_factory_presets(root, p, o.config)? else {
-        return Ok(None);
+        return Ok(());
     };
-    let payload = presets::vst3_preset_payload(&fp, p, o.config);
-    Ok((!payload.is_empty()).then_some(payload))
+    for (rel, bytes) in presets::vst3_preset_payload(&fp, p, o.config) {
+        let dst = staging.join(VST3_PRESETS_DIR).join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dst, bytes)?;
+    }
+    Ok(())
 }
 
-/// The distribution descriptor for `p`'s VST3 preset component (the
-/// pkg itself is built by [`build_vst3_preset_component`] /
-/// `stage_components_only`). `None` when there's nothing to ship.
+/// The distribution descriptor for `p`'s VST3 preset component, when its
+/// staged tree has one (the pkg itself is built by
+/// [`build_vst3_preset_component`]).
 fn vst3_preset_descriptor(
-    root: &Path,
     p: &PluginDef,
     o: &PackageOpts,
-) -> Result<Option<ExtraComponent>, crate::CargoTruceError> {
-    Ok(
-        vst3_preset_payload_for(root, p, o)?.map(|_| ExtraComponent {
-            suffix: "vst3presets".to_string(),
-            label: "VST3-Presets".to_string(),
-            parent: PkgFormat::Vst3,
-        }),
-    )
+    staging: &Path,
+) -> Option<ExtraComponent> {
+    let staged = staging.join(VST3_PRESETS_DIR);
+    let has_presets = fs::read_dir(&staged).is_ok_and(|mut d| d.next().is_some());
+    (o.plugin_formats.of(p).contains(&PkgFormat::Vst3) && has_presets).then(|| ExtraComponent {
+        suffix: "vst3presets".to_string(),
+        label: "VST3-Presets".to_string(),
+        parent: PkgFormat::Vst3,
+    })
 }
 
-/// Build the VST3-presets pkg component into `components_dir` and
-/// return its descriptor, or `None` when nothing to ship.
+/// Build the VST3-presets pkg component from the staged tree into
+/// `components_dir` and return its descriptor, or `None` when there's
+/// nothing to ship.
 fn build_vst3_preset_component(
-    root: &Path,
     p: &PluginDef,
     o: &PackageOpts,
     staging: &Path,
     components_dir: &Path,
 ) -> Result<Option<ExtraComponent>, crate::CargoTruceError> {
-    let Some(payload) = vst3_preset_payload_for(root, p, o)? else {
-        return Ok(None);
-    };
-    let Some(ec) = vst3_preset_descriptor(root, p, o)? else {
+    let Some(ec) = vst3_preset_descriptor(p, o, staging) else {
         return Ok(None);
     };
     let pkg_id = format!("{}.{}.{}", o.config.vendor.id, p.bundle_id, ec.suffix);
     build_preset_component(
-        staging,
+        &staging.join(VST3_PRESETS_DIR),
         components_dir,
         &p.file_stem(),
         &pkg_id,
         &ec.label,
         "/Library/Audio/Presets",
         o.version,
-        &payload,
     )?;
     Ok(Some(ec))
 }
@@ -1105,56 +1195,11 @@ fn build_vst3_preset_component(
 fn package_one_plugin(root: &Path, p: &PluginDef, dist_dir: &Path, o: &PackageOpts) -> Res {
     eprintln!("\nPackaging: {}", p.name);
 
-    let staging = truce_build::target_dir(root)
-        .join("package/macos/plugin")
-        .join(&p.bundle_id);
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging)?;
+    let staging = o.staging_root.join(&p.bundle_id);
 
-    let plugin_formats = formats_for_plugin(o.formats, p);
-
+    let plugin_formats = o.plugin_formats.of(p).to_vec();
     // Step 2: Stage signed bundles
-    for fmt in &plugin_formats {
-        eprintln!("  Staging {}...", fmt.label());
-        // macOS package staging reads from `target/release/` after lipo
-        // has produced a universal Mach-O at the canonical path; pass
-        // None so `release_lib_for_target` resolves there.
-        let result = match fmt {
-            PkgFormat::Clap => stage_clap(
-                root,
-                p,
-                o.config,
-                &staging,
-                &crate::application_identity(),
-                None,
-            ),
-            PkgFormat::Vst3 => stage_vst3(root, p, o.config, &staging, None),
-            PkgFormat::Vst2 => stage_vst2(root, p, o.config, &staging, None).map(|_| ()),
-            // The staged bundle is already codesigned; macOS packaging
-            // has no use for the returned paths.
-            PkgFormat::External(e) => stage_external_packaged(
-                e,
-                root,
-                p,
-                o.config,
-                &staging,
-                &crate::application_identity(),
-                None,
-            )
-            .map(|_| ()),
-            PkgFormat::Au2 => stage_au2(root, p, o.config, &staging),
-            PkgFormat::Au3 => stage_au3(root, p, o.config, &staging),
-            PkgFormat::Aax => stage_aax(root, p, o.config, &staging, o.universal, o.no_pace_sign),
-            PkgFormat::Standalone => stage_standalone(root, p, o.config, &staging),
-        };
-        match result {
-            Ok(()) => eprintln!("    ok"),
-            Err(e) => {
-                eprintln!("    FAILED: {e}");
-                return Err(e);
-            }
-        }
-    }
+    stage_plugin_formats(root, p, o, &staging, &plugin_formats)?;
 
     // Step 2.5: Notarization-readiness check.
     // Mirror Apple's notarization-server checks locally - every
@@ -1187,10 +1232,9 @@ fn package_one_plugin(root: &Path, p: &PluginDef, dist_dir: &Path, o: &PackageOp
         run_pkgbuild_for_format(p, fmt, &staging, &components_dir, &scripts_dir, o)?;
     }
     // Out-of-bundle VST3 presets ship as their own component.
-    let extras: Vec<ExtraComponent> =
-        build_vst3_preset_component(root, p, o, &staging, &components_dir)?
-            .into_iter()
-            .collect();
+    let extras: Vec<ExtraComponent> = build_vst3_preset_component(p, o, &staging, &components_dir)?
+        .into_iter()
+        .collect();
 
     // Step 4: Generate distribution.xml. Pass the sanitized
     // file stem (not `p.name`) so the `<pkg-ref>` URLs match the
@@ -1207,7 +1251,7 @@ fn package_one_plugin(root: &Path, p: &PluginDef, dist_dir: &Path, o: &PackageOp
         &extras,
         o.version,
         Some(&o.config.macos.packaging),
-        o.effective_scope,
+        o.effective_scope(&[p]),
         crate::read_standalone_bin_name(&p.crate_name).is_some(),
     );
     let dist_xml_path = staging.join("distribution.xml");
@@ -1273,10 +1317,10 @@ fn package_one_plugin(root: &Path, p: &PluginDef, dist_dir: &Path, o: &PackageOp
 }
 
 /// Step 6 of the per-plugin packaging pipeline: productbuild → signed
-/// `.pkg`. The dist suffix uses the developer-requested `scope`, not the
-/// widened `effective_scope` - a `--user` build that widened to System
-/// because it bundles AAX still gets the `-user` filename so the
-/// developer's CI scripts find it.
+/// `.pkg`. The dist suffix uses the developer-requested `scope`, not
+/// the widened [`PackageOpts::effective_scope`] - a `--user` build that
+/// widened to System because it bundles AAX still gets the `-user`
+/// filename so the developer's CI scripts find it.
 fn run_productbuild(
     p: &PluginDef,
     dist_dir: &Path,

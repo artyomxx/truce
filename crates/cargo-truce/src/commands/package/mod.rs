@@ -9,6 +9,8 @@ use crate::CargoTruceError;
 use crate::PluginDef;
 use crate::Res;
 
+pub(crate) mod assemble;
+pub(crate) mod formats;
 pub(crate) mod stage;
 pub(crate) mod verify;
 
@@ -90,6 +92,33 @@ impl SuiteSelection {
         };
         Err(format!("--suite: no suite matches {unknown:?}. Available suites: {available}").into())
     }
+}
+
+/// With `--suite <name>` (and no `-p`), the plugins of the selected
+/// `suites`, each once, in suite order: a run that ships some suites
+/// builds and packages only their members, not every plugin in
+/// `truce.toml`. `None` when no suite was named (or `--no-suite`
+/// overrides it), meaning every plugin `-p` allows.
+pub(crate) fn suite_members<'a>(
+    selection: &SuiteSelection,
+    plugin_filter: bool,
+    suites: &[crate::config::ResolvedSuite<'a>],
+) -> Option<Vec<&'a crate::PluginDef>> {
+    if selection.only_suites.is_empty() || selection.no_suite || plugin_filter {
+        return None;
+    }
+    let mut members: Vec<&crate::PluginDef> = Vec::new();
+    for plugin in suites.iter().flat_map(|s| s.plugins.iter().copied()) {
+        if !members.iter().any(|m| m.bundle_id == plugin.bundle_id) {
+            members.push(plugin);
+        }
+    }
+    eprintln!(
+        "Limiting to {} plugin{} for the selected suite(s).",
+        members.len(),
+        if members.len() == 1 { "" } else { "s" }
+    );
+    Some(members)
 }
 
 /// Strip the suite-selection flags out of `args` before the
@@ -455,12 +484,16 @@ pub(crate) fn cmd_package(args: &[String]) -> Res {
     // `--no-default-features` opts out of re-adding each plugin's
     // non-format default features (e.g. `ara`) to the per-format builds.
     crate::set_no_default_features(no_default_features);
+    let (assemble_from, args) = assemble::extract(&args)?;
     // iOS short-circuit: AU v3 inside an `.ipa` is the only viable
     // iOS distribution shape and doesn't share any of the macOS /
     // Windows / Linux packaging pipeline (no productbuild, no Inno
     // Setup, no tarball). Handle it as a thin pass-through before
     // the platform dispatch.
     if args.iter().any(|a| a == "--ios") {
+        if assemble_from.is_some() {
+            return Err("--assemble-from doesn't apply to --ios packaging".into());
+        }
         #[cfg(target_os = "macos")]
         {
             return package_ios(&args);
@@ -477,17 +510,18 @@ pub(crate) fn cmd_package(args: &[String]) -> Res {
     if !selection.only_suites.is_empty() {
         selection.validate_against(&crate::load_config()?.suites)?;
     }
+    let assemble_from = assemble_from.as_deref();
     #[cfg(target_os = "windows")]
     {
-        windows::cmd_package_windows(&args, &selection)
+        windows::cmd_package_windows(&args, &selection, assemble_from)
     }
     #[cfg(target_os = "macos")]
     {
-        macos::cmd_package_macos(&args, &selection)
+        macos::cmd_package_macos(&args, &selection, assemble_from)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        linux::cmd_package_linux(&args, &selection)
+        linux::cmd_package_linux(&args, &selection, assemble_from)
     }
 }
 
@@ -569,15 +603,19 @@ per-suite installers by default. See docs for the schema.
 
 Selection (composable):
   -p <crate>           Package only this plugin crate's installer.
-  --suite <name>       Package only this suite (repeatable).
+  --suite <name>       Package only this suite (repeatable), and build
+                       and package only its member plugins.
   --no-suite           Skip suite installers.
   --no-per-plugin      Skip per-plugin installers.
 
 Format selection:
   --formats <list>     Comma-separated subset
                        (clap,vst3,vst2,au2,au3,aax,standalone).
-                       Default: every format in the plugin's
-                       `[features].default`.
+                       Default (and with no `[packaging] formats` in
+                       truce.toml): each plugin's own formats, those its
+                       `[features].default` turns on. With a list, each
+                       plugin gets the listed formats it has a feature
+                       for; the rest are skipped for it with a note.
   --features <list>    Extra Cargo features for the plugin crate,
                        comma/space-separated. Additive, applied to every
                        underlying build. Format features are reserved -
@@ -607,10 +645,23 @@ Build target (macOS):
                        Single-arch build of that architecture. The host
                        may be the other one. Not with --host-only.
 
-Build invocation (Linux):
-  --no-build           Skip the implicit `cargo truce build` and use the
-                       existing `target/bundles/` manifest as-is. Errors
-                       if no manifest is present.
+Build invocation:
+  --assemble-from <DIR>
+                       Package bundles that already exist (e.g. signed
+                       elsewhere) instead of building: no build, no
+                       per-format staging, no bundle signing. Reads each
+                       plugin's tree from `<DIR>/<bundle_id>/`, in the
+                       layout `--no-installer` leaves under
+                       `target/package/<os>/[<arch>/]plugin/`, out-of-bundle
+                       factory presets included (never regenerated). Fails
+                       if a selected plugin, format or shipped preset set
+                       is missing. `<DIR>` is never modified; the installer
+                       is still signed unless --no-sign.
+  --no-installer       Stage each plugin's tree and stop (no .pkg / .exe /
+                       tarball) - the input `--assemble-from` reads.
+  --no-build           Linux: skip the implicit `cargo truce build` and use
+                       the existing `target/bundles/` manifest as-is.
+                       Errors if no manifest is present.
 
 Codegen tuning (all platforms):
   --target-cpu <value> Override the x86_64 default of `-C target-cpu=x86-64-v3`.

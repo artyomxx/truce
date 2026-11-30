@@ -628,85 +628,80 @@ pub(crate) fn plist_version_keys(version: &str) -> String {
 }
 
 /// Resolve a plugin crate's `Cargo.toml` path via `cargo metadata`.
-/// Used by `detect_default_features` to find the manifest in
-/// workspace layouts where plugins live in arbitrary subdirectories.
-pub(crate) fn locate_plugin_manifest(project_root: &Path, crate_name: &str) -> Option<PathBuf> {
-    let out = Command::new("cargo")
-        .args([
-            "metadata",
-            "--no-deps",
-            "--format-version=1",
-            "--manifest-path",
-        ])
-        .arg(project_root.join("Cargo.toml"))
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    // Cheap substring parse - avoids depending on serde_json here. We
-    // only need `"name":"crate_name"` and the package's `"manifest_path"`.
-    //
-    // `cargo metadata` emits each package as
-    // `{"name":..., "version":..., ..., "manifest_path":..., ...}` -
-    // `manifest_path` is always *after* `name` within the same object,
-    // and only appears at the package level (not in `dependencies` /
-    // `targets`). So scanning forward from the matched `name` lands on
-    // the right package's path. The earlier symmetric window scan
-    // could see the *previous* package's `manifest_path` (which sits
-    // right before the next `name` field) and silently return it.
-    let text = String::from_utf8_lossy(&out.stdout);
-    let name_needle = format!("\"name\":\"{crate_name}\"");
-    let idx = text.find(&name_needle)?;
-    let after = &text[idx + name_needle.len()..];
-    let mp_marker = "\"manifest_path\":\"";
-    let mp_idx = after.find(mp_marker)?;
-    let rest = &after[mp_idx + mp_marker.len()..];
-    let end = rest.find('"')?;
-    Some(PathBuf::from(&rest[..end]))
+/// Finds the manifest in the single-crate layout and in workspace
+/// layouts where plugins live in arbitrary subdirectories.
+///
+/// # Errors
+///
+/// When `cargo metadata` fails (its stderr is in the message) or lists
+/// no such member.
+pub(crate) fn locate_plugin_manifest(
+    project_root: &Path,
+    crate_name: &str,
+) -> Result<PathBuf, CargoTruceError> {
+    workspace_package_field(project_root, crate_name, "manifest_path").map(PathBuf::from)
 }
 
 /// The plug-in crate's *resolved* version via `cargo metadata`, so
 /// `version.workspace = true` and a crate-local `version` both work.
-/// `None` if metadata fails or the crate isn't found.
+/// Errors as [`locate_plugin_manifest`].
+pub(crate) fn read_plugin_crate_version(
+    project_root: &Path,
+    crate_name: &str,
+) -> Result<String, CargoTruceError> {
+    workspace_package_field(project_root, crate_name, "version")
+}
+
+/// A string field of the workspace member `crate_name` in the root's
+/// (memoized) `cargo metadata`, or why it can't be read.
+fn workspace_package_field(
+    project_root: &Path,
+    crate_name: &str,
+    field: &str,
+) -> Result<String, CargoTruceError> {
+    let metadata = cargo_metadata_text(project_root)?;
+    package_field(&metadata, crate_name, field).ok_or_else(|| {
+        format!("`cargo metadata` lists no workspace member `{crate_name}` with a `{field}`").into()
+    })
+}
+
+/// A string field of package `crate_name` in `cargo metadata` JSON.
 ///
 /// Looks the package up by key in the parsed JSON (`packages[].name`),
-/// not by substring, so it doesn't depend on cargo's key order. `--no-deps`
-/// means `packages` holds only workspace members, so find-by-name is
-/// unambiguous.
-pub(crate) fn read_plugin_crate_version(project_root: &Path, crate_name: &str) -> Option<String> {
-    let text = cargo_metadata_text(project_root)?;
-    // Parse by key, not by substring: `cargo metadata`'s JSON key order
-    // isn't contractual, so a `"name":"…","version":"…"` match would be
-    // fragile across cargo versions.
-    let meta: serde_json::Value = serde_json::from_str(&text).ok()?;
+/// not by substring: cargo's key order isn't contractual, and a member
+/// that depends on the plugin names it too, in its `dependencies`.
+/// `--no-deps` means `packages` holds only workspace members, so
+/// find-by-name is unambiguous.
+fn package_field(metadata: &str, crate_name: &str, field: &str) -> Option<String> {
+    let meta: serde_json::Value = serde_json::from_str(metadata).ok()?;
     meta.get("packages")?
         .as_array()?
         .iter()
         .find(|pkg| pkg.get("name").and_then(serde_json::Value::as_str) == Some(crate_name))?
-        .get("version")?
+        .get(field)?
         .as_str()
         .map(str::to_string)
 }
 
 /// `cargo metadata --no-deps` stdout for a workspace root, memoized for
-/// the process. Packaging a plug-in calls [`read_plugin_crate_version`]
-/// once per output format, and `cargo metadata` is a multi-hundred-ms
+/// the process. Packaging a plug-in reads it once per output format
+/// ([`read_plugin_crate_version`]) and once per plugin
+/// ([`locate_plugin_manifest`]), and `cargo metadata` is a multi-hundred-ms
 /// shell-out; the output is identical across those calls (one workspace),
-/// so cache it per root. A failure is cached as `None` too - it's
-/// deterministic within a run and re-shelling wouldn't change it.
-fn cargo_metadata_text(project_root: &Path) -> Option<String> {
+/// so cache it per root. A failure is cached too, with cargo's stderr -
+/// it's deterministic within a run and re-shelling wouldn't change it.
+fn cargo_metadata_text(project_root: &Path) -> Result<String, CargoTruceError> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<String>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Result<String, String>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(cached) = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(project_root)
     {
-        return cached.clone();
+        return cached.clone().map_err(Into::into);
     }
 
     let text = (|| {
@@ -719,17 +714,23 @@ fn cargo_metadata_text(project_root: &Path) -> Option<String> {
             ])
             .arg(project_root.join("Cargo.toml"))
             .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+            .map_err(|e| format!("couldn't run `cargo metadata`: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(format!(
+                "`cargo metadata` failed for {}: {}",
+                project_root.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
     })();
 
     cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(project_root.to_path_buf(), text.clone());
-    text
+    text.map_err(Into::into)
 }
 
 /// The version a plug-in's bundle metadata (plist / AU `AudioComponents`
@@ -753,15 +754,12 @@ pub(crate) fn plugin_version(
         // `[[plugin]].version` wins; skip the metadata shell-out.
         String::new()
     } else {
-        read_plugin_crate_version(root, &p.crate_name).ok_or_else(
-            || -> crate::CargoTruceError {
-                format!(
-                    "could not determine the version of plugin crate `{}` from cargo metadata",
-                    p.crate_name
-                )
-                .into()
-            },
-        )?
+        read_plugin_crate_version(root, &p.crate_name).map_err(|e| {
+            format!(
+                "could not determine the version of plugin crate `{}`: {e}",
+                p.crate_name
+            )
+        })?
     };
     Ok(truce_build::effective_plugin_version(
         p.version.as_deref(),
@@ -807,7 +805,7 @@ pub(crate) fn cargo_workspace_root(manifest_dir: &Path) -> Option<PathBuf> {
 /// then default to the scaffold convention `{crate_name}-standalone`,
 /// which is also what the doc instructs hand-written plugins to use.
 pub(crate) fn read_standalone_bin_name(crate_name: &str) -> Option<String> {
-    let manifest = locate_plugin_manifest(&project_root(), crate_name)?;
+    let manifest = locate_plugin_manifest(&project_root(), crate_name).ok()?;
     let content = fs::read_to_string(&manifest).ok()?;
     let doc: toml::Table = content.parse().ok()?;
     let bins = doc.get("bin")?.as_array()?;
@@ -835,38 +833,6 @@ pub(crate) fn read_standalone_bin_name(crate_name: &str) -> Option<String> {
     None
 }
 
-/// Detect which format features to build when the user didn't pass
-/// any `--clap` / `--vst3` / etc. flags.
-///
-/// Lookup order:
-///
-/// 1. **Root `Cargo.toml`'s `[features].default`** - the single-crate
-///    layout (`cargo truce new` produces this). Most reliable signal.
-/// 2. **Plugin crates listed in `truce.toml`** - the workspace layout
-///    (`cargo truce new --workspace`). Reads each plugin's own
-///    `[features].default` and returns the **union**, so `install`
-///    tries the formats declared by at least one plugin and skips the
-///    rest.
-pub(crate) fn detect_default_features() -> HashSet<String> {
-    let root = project_root();
-
-    // Single-crate layout: root Cargo.toml has a `[features]` table.
-    let root_defaults = read_default_features(&root.join("Cargo.toml"));
-    if !root_defaults.is_empty() {
-        return root_defaults;
-    }
-
-    // Workspace layout: iterate plugins from `truce.toml` and union
-    // their declared default features.
-    let mut union = HashSet::new();
-    if let Ok(config) = crate::load_config() {
-        for p in &config.plugin {
-            union.extend(plugin_default_features(&root, &p.crate_name));
-        }
-    }
-    union
-}
-
 /// Parse a manifest's `[features]` table into `name -> its enabled
 /// entries` (feature names, `dep:pkg`, and `pkg/feat` alike). Empty when
 /// the file is unreadable or declares no features.
@@ -889,22 +855,52 @@ fn read_features_table(manifest: &Path) -> BTreeMap<String, Vec<String>> {
     out
 }
 
-/// A manifest's `[features].default` array as a set.
-fn read_default_features(manifest: &Path) -> HashSet<String> {
-    read_features_table(manifest)
-        .get("default")
-        .map(|d| d.iter().cloned().collect())
-        .unwrap_or_default()
+/// Every feature one plugin crate's `[features].default` turns on,
+/// following one feature enabling another (`standalone-playback =
+/// ["standalone", ...]` turns on `standalone`).
+///
+/// # Errors
+///
+/// When the manifest can't be located ([`locate_plugin_manifest`]) -
+/// rather than an empty set, which would read as a plugin with no
+/// formats.
+pub(crate) fn plugin_enabled_default_features(
+    root: &Path,
+    crate_name: &str,
+) -> Result<HashSet<String>, CargoTruceError> {
+    locate_plugin_manifest(root, crate_name).map(|m| enabled_defaults(&read_features_table(&m)))
 }
 
-/// One plugin crate's declared default features (its `[features].default`).
-/// Empty when the crate declares none or its manifest can't be located.
-/// Resolves the crate's own manifest, so it works in both the single-crate
-/// and workspace layouts.
-pub(crate) fn plugin_default_features(root: &Path, crate_name: &str) -> HashSet<String> {
-    locate_plugin_manifest(root, crate_name)
-        .map(|m| read_default_features(&m))
-        .unwrap_or_default()
+/// Every feature one plugin crate declares in `[features]`.
+///
+/// # Errors
+///
+/// As [`plugin_enabled_default_features`].
+pub(crate) fn plugin_declared_features(
+    root: &Path,
+    crate_name: &str,
+) -> Result<HashSet<String>, CargoTruceError> {
+    locate_plugin_manifest(root, crate_name).map(|m| read_features_table(&m).into_keys().collect())
+}
+
+/// The features `default` turns on in a `[features]` table, transitively.
+/// Only the crate's own features: `dep:x` and `x/feature` entries enable
+/// dependencies, not features of this crate.
+fn enabled_defaults(table: &BTreeMap<String, Vec<String>>) -> HashSet<String> {
+    let mut on = HashSet::new();
+    let mut todo: Vec<&str> = table
+        .get("default")
+        .map(|d| d.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    while let Some(feature) = todo.pop() {
+        if feature.starts_with("dep:") || feature.contains('/') || !on.insert(feature.to_string()) {
+            continue;
+        }
+        if let Some(next) = table.get(feature) {
+            todo.extend(next.iter().map(String::as_str));
+        }
+    }
+    on
 }
 
 /// Cargo `--features` tokens (`crate/feature`) for every non-format
@@ -922,7 +918,7 @@ pub(crate) fn namespaced_nonformat_defaults(root: &Path, crate_names: &[&str]) -
     }
     let mut out = Vec::new();
     for name in crate_names {
-        let Some(manifest) = locate_plugin_manifest(root, name) else {
+        let Ok(manifest) = locate_plugin_manifest(root, name) else {
             continue;
         };
         let table = read_features_table(&manifest);
@@ -1385,6 +1381,49 @@ pub(crate) fn check_cmd(cmd: &str, args: &[&OsStr], label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A member that depends on the plugin names it in its
+    /// `dependencies`; when that member sorts first, the lookup must still
+    /// return the plugin's own package, not the dependent's.
+    #[test]
+    fn package_field_finds_the_member_not_a_dependent() {
+        let metadata = r#"{"packages":[
+            {"name":"suite","version":"0.1.0","dependencies":[{"name":"gain","req":"*"}],
+             "manifest_path":"/ws/suite/Cargo.toml"},
+            {"manifest_path":"/ws/gain/Cargo.toml","name":"gain","version":"1.2.3","dependencies":[]}
+        ]}"#;
+        assert_eq!(
+            package_field(metadata, "gain", "manifest_path").as_deref(),
+            Some("/ws/gain/Cargo.toml")
+        );
+        assert_eq!(
+            package_field(metadata, "gain", "version").as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(package_field(metadata, "missing", "version"), None);
+    }
+
+    /// `default` turns on what it lists and, through them, what those list:
+    /// `standalone-playback` brings `standalone`. Dependency entries aren't
+    /// features of the crate.
+    #[test]
+    fn enabled_defaults_follow_feature_chains() {
+        let table: std::collections::BTreeMap<String, Vec<String>> = [
+            ("default", vec!["clap", "standalone-playback", "dep:extra"]),
+            (
+                "standalone-playback",
+                vec!["standalone", "truce-standalone/playback"],
+            ),
+            ("standalone", vec!["dep:truce-standalone"]),
+            ("vst2", vec!["dep:truce-vst2"]),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect()))
+        .collect();
+        let mut on: Vec<String> = super::enabled_defaults(&table).into_iter().collect();
+        on.sort();
+        assert_eq!(on, ["clap", "standalone", "standalone-playback"]);
+    }
     use std::sync::atomic::AtomicU64;
 
     /// Every AAX command finds bundles through this one folder, so it has
